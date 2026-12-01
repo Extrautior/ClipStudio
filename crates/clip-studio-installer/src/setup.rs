@@ -23,9 +23,9 @@ use crate::media;
 use crate::plan::{self, Decision};
 use crate::platform::{self, ComApartment, SetupMutex};
 use crate::registry;
-use crate::uninstall_registration::{
-    self, APP_PATHS_SUBKEY, APP_PATHS_VALUE_NAMES, UNINSTALL_SUBKEY, UNINSTALL_VALUE_NAMES,
-};
+use crate::uninstall_registration::{self, APP_PATHS_VALUE_NAMES, UNINSTALL_VALUE_NAMES};
+#[cfg(not(feature = "e2e-sandbox"))]
+use crate::uninstall_registration::{APP_PATHS_SUBKEY, UNINSTALL_SUBKEY};
 
 pub const SETUP_MUTEX: &str = "Local\\NoiseToggleClipStudio.Setup";
 pub const SHORTCUT_NAME: &str = "NoiseToggle Clip Studio.lnk";
@@ -53,7 +53,15 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// With the test-only `e2e-sandbox` feature every path comes from
+    /// `NT_E2E_ROOT`; release builds use the real per-user folders.
+    #[cfg(feature = "e2e-sandbox")]
+    pub fn production() -> io::Result<Self> {
+        Ok(crate::e2e::paths())
+    }
+
     /// Must be called on a thread with COM initialized (known-folder lookup).
+    #[cfg(not(feature = "e2e-sandbox"))]
     pub fn production() -> io::Result<Self> {
         let local = platform::local_app_data()?;
         Ok(Self {
@@ -250,6 +258,7 @@ pub fn install(
     verify: impl FnOnce(&Path, &Version) -> Result<()>,
 ) -> Result<()> {
     fs::create_dir_all(&paths.install_dir).map_err(io_error)?;
+    remove_stale_stage_directories(&paths.install_dir);
     let stage = UniqueDirectory::create(&paths.install_dir, "stage")?;
     for entry in &package.entries {
         stage.write(&entry.name, entry.data)?;
@@ -503,6 +512,27 @@ const MAX_UNIQUE_DIRECTORY_ATTEMPTS: u32 = 100;
 static NEXT_UNIQUE_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct UniqueDirectory(PathBuf);
+
+/// Remove staging directories left by an interrupted earlier run. Only
+/// `.noisetoggle-clip-stage-*.tmp` directories are touched: they hold new
+/// files that were never committed. Backup directories are kept because they
+/// may be the only copy of the previous version. Callers hold the setup
+/// mutex, so no other installer can be using these directories.
+fn remove_stale_stage_directories(install_dir: &Path) {
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".noisetoggle-clip-stage-")
+            && name.ends_with(".tmp")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 impl UniqueDirectory {
     fn create(parent: &Path, label: &str) -> Result<Self> {
@@ -827,6 +857,11 @@ mod tests {
 
     #[test]
     fn imported_legacy_media_is_verified_and_preserved() {
+        // `install` writes the shortcut through COM; tests that bypass
+        // `run_with` must initialize the apartment themselves (the test
+        // harness may run this on a fresh thread).
+        let _com =
+            ComApartment::initialize(windows::Win32::System::Com::COINIT_APARTMENTTHREADED).ok();
         let fixture = Fixture::new("media");
         let legacy = fixture.root.join("legacy");
         let legacy_media = legacy.join("media");

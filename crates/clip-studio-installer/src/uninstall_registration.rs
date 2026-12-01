@@ -84,8 +84,8 @@ pub fn uninstall_command(
         "powershell.exe -NoProfile -NonInteractive{window_style} -ExecutionPolicy Bypass -Command \"$ErrorActionPreference = 'Stop'; \
          $d = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{dir}')); \
          $s = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{shortcut}')); \
-         $r = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{uninstall}')); \
-         $ap = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{app_paths}')); \
+         $r = 'HKCU:\\' + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{uninstall}')); \
+         $ap = 'HKCU:\\' + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{app_paths}')); \
          $target = [IO.Path]::GetFullPath([IO.Path]::Combine($d, 'NoiseToggleClipStudio.exe')); \
          Get-CimInstance Win32_Process -Filter 'Name=''NoiseToggleClipStudio.exe''' | ForEach-Object {{ \
            if ($_.ExecutablePath) {{ \
@@ -212,6 +212,14 @@ mod tests {
         assert!(command.contains("Remove-Item -LiteralPath $s"));
         assert!(command.contains("Remove-Item -LiteralPath $r"));
         assert!(command.contains("Remove-Item -LiteralPath $ap"));
+        assert!(
+            command.contains(r"$r = 'HKCU:\' + "),
+            "the uninstall key must be removed through the registry provider"
+        );
+        assert!(
+            command.contains(r"$ap = 'HKCU:\' + "),
+            "the App Paths key must be removed through the registry provider"
+        );
         // Never touch NoiseToggle's executable, keys or the ClipStudio data dir.
         assert!(!command.contains("NoiseToggle.exe"));
         assert!(!command.contains("Uninstall\\\\NoiseToggle'"));

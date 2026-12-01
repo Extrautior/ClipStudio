@@ -6,6 +6,10 @@ publish.workspace = true
 
 [features]
 packaged = []
+# Test-only: redirect every filesystem and HKCU path below `NT_E2E_ROOT`.
+# Never enable this feature in release builds; the release scripts and the
+# GitHub workflows build without it (see reports/W6-e2e.md).
+e2e-sandbox = []
 
 [[bin]]
 name = "ClipStudioSetup"

@@ -10,6 +10,8 @@
 pub mod bundle;
 #[cfg(windows)]
 pub mod cli;
+#[cfg(all(windows, feature = "e2e-sandbox"))]
+pub mod e2e;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
