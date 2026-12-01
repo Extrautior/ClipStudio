@@ -6,6 +6,14 @@ It is built in native Rust and uses FFmpeg/FFprobe for encoding and mpv for prev
 
 ![Clip Studio library](docs/screenshots/library.png)
 
+![Clip Studio editor](docs/screenshots/editor.png)
+
+| About & Updates | Media components on first use |
+|---|---|
+| ![About and Updates](docs/screenshots/about-updates.png) | ![Media components consent](docs/screenshots/media-components.png) |
+
+Screenshots use generated test patterns, not real recordings.
+
 ## What it does
 
 - **Find:** scan your recording folders into a thumbnail-led library with search, filters, favorites, duration and technical metadata.

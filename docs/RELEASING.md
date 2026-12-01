@@ -5,7 +5,7 @@ Releases are built and published by GitHub Actions from an annotated version tag
 ## Prerequisites
 
 - Write access to `Extrautior/ClipStudio`.
-- The `UPDATE_SIGNING_KEY` repository secret is set to the base64-encoded 32-byte Ed25519 seed for the Clip Studio update key. The matching public key is embedded in `crates/noisetoggle-clip-studio/src/update_key.rs`. This key pair is separate from NoiseToggle's. Never commit a private key.
+- The `UPDATE_SIGNING_KEY` repository secret is set to the base64-encoded 32-byte Ed25519 seed for the Clip Studio update key. The matching public key is embedded in `crates/clip-studio/src/update_key.rs`. This key pair is separate from NoiseToggle's. Never commit a private key.
 - The matching public key must already be in the source being tagged.
 
 ## Release checklist
@@ -38,7 +38,7 @@ Releases are built and published by GitHub Actions from an annotated version tag
 Before tagging, confirm:
 
 - No third-party media binary is embedded in the installer or committed to the repository.
-- The pinned FFmpeg/mpv versions, publisher URLs, archive SHA-256 and runtime SHA-256 in `docs/clip-studio-media/` (or the build pins file) still match the publishers' current artifacts.
+- The pinned FFmpeg/mpv versions, publisher URLs, archive SHA-256 and runtime SHA-256 in `crates/clip-studio/src/media_install.rs` still match the publishers' current artifacts.
 - The in-app consent panel lists the component names, versions, publisher URLs, hashes and licenses.
 
 ## If a release is wrong

@@ -52,7 +52,7 @@ Segoe UI Variable Text, falling back to Segoe UI. Sizes: 20 semibold page titles
 - Nothing animates or polls while no window is visible.
 ## Clip Studio
 
-Clip Studio uses its own design system, separate from the NoiseToggle settings/tray palette above. It is implemented in `crates/noisetoggle-clip-studio/src/ui/theme.rs` (tokens and components), `ui/icons.rs` (Phosphor outline icons, MIT) and `ui/chrome.rs` (title bar, toast). Every screen draws with those helpers. Local one-off colours, fonts, corner radii or button styles are not allowed; legacy constants in `ui.rs` alias the tokens.
+Clip Studio uses its own design system, separate from the NoiseToggle settings/tray palette above. It is implemented in `crates/clip-studio/src/ui/theme.rs` (tokens and components), `ui/icons.rs` (Phosphor outline icons, MIT) and `ui/chrome.rs` (title bar, toast). Every screen draws with those helpers. Local one-off colours, fonts, corner radii or button styles are not allowed; legacy constants in `ui.rs` alias the tokens.
 
 ### Direction (pinned by the user's mockup, 2026-11-30)
 
