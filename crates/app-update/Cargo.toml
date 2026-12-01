@@ -1,0 +1,24 @@
+[package]
+name = "app-update"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Small, dependency-light signed-update client (GitHub Releases + Ed25519 manifest)."
+
+[features]
+default = []
+# Never enable in release builds. Allows tests to point the updater at a
+# loopback HTTP server instead of github.com.
+test-endpoints = []
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = { version = "1", features = ["serde"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Threading"] }

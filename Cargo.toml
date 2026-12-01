@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/clip-studio",
+    "crates/clip-studio-installer",
+    "crates/app-update",
+    "tools/release-tool",
 ]
 
 [workspace.package]

@@ -664,7 +664,10 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
 pub fn switch_row(ui: &mut Ui, label: &str, description: Option<&str>, on: &mut bool) -> Response {
     let mut out = None;
     ui.horizontal(|ui| {
+        // Reserve room for the switch so long descriptions wrap before it.
+        let text_width = (ui.available_width() - 64.0).max(120.0);
         ui.vertical(|ui| {
+            ui.set_max_width(text_width);
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(label_text(label));
             if let Some(text) = description {

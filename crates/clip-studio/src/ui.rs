@@ -90,6 +90,12 @@ pub fn install_style(context: &egui::Context) {
     theme::install(context);
 }
 
+/// QA-only: select Settings › About & Updates at startup so a screenshot
+/// harness can capture the panel without driving the pointer.
+pub(crate) fn open_settings_about(context: &egui::Context) {
+    pages::open_settings_about(context);
+}
+
 pub fn show(studio: &mut Studio, context: &egui::Context) {
     hide_video_host_for_dialog(studio);
     if studio.preview_fullscreen && studio.tab == Tab::Editor && studio.project.is_some() {
@@ -153,6 +159,7 @@ pub(crate) fn dialog_visible(studio: &Studio) -> bool {
         || studio.confirm_start_new_edit
         || studio.share_confirmation.is_some()
         || studio.picker_open
+        || studio.media_consent_open
 }
 
 /// Live timeline drawing rect, for mapping Explorer drops onto edit time.

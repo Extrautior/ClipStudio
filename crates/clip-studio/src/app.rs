@@ -20,6 +20,9 @@ use noisetoggle_clip_studio::library::{
     common_recording_folders,
 };
 use noisetoggle_clip_studio::load_trace;
+use noisetoggle_clip_studio::media_install::{
+    self, InstallProgress, MediaConfiguration, MediaHealth, MediaLocation,
+};
 use noisetoggle_clip_studio::playback::{
     Command as PlayerCommand, Event as PlaybackEvent, LoadRequest, Player, Snapshot,
 };
@@ -29,7 +32,12 @@ use noisetoggle_clip_studio::project::{
 use noisetoggle_clip_studio::queue::{UploadJob, UploadQueue, UploadQueueConfig, UploadRequest};
 use noisetoggle_clip_studio::selection::{TimelineItem, TimelineSelection};
 use noisetoggle_clip_studio::storage::{MediaTools, Storage};
+use noisetoggle_clip_studio::updates::{self, InstallSafety};
 use serde::{Deserialize, Serialize};
+
+use app_update::{
+    InstallMode, Preferences as UpdatePreferences, UpdateController, UpdateStatus, UpdaterConfig,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
@@ -421,6 +429,21 @@ pub struct Studio {
     pub(crate) root: PathBuf,
     profile_isolated: bool,
     pub(crate) media: MediaTools,
+    pub(crate) media_location: MediaLocation,
+    pub(crate) media_health: MediaHealth,
+    media_health_rx: Option<Receiver<MediaHealth>>,
+    pub(crate) media_consent_open: bool,
+    pub(crate) media_consent_dismissed: bool,
+    pub(crate) media_error: Option<String>,
+    pub(crate) media_download: Option<MediaDownloadTask>,
+    pub(crate) updater: Option<UpdateController>,
+    pub(crate) update_config: Option<UpdaterConfig>,
+    pub(crate) update_preferences: UpdatePreferences,
+    pub(crate) updater_error: Option<String>,
+    pub(crate) update_install_error: Option<String>,
+    pub(crate) update_available_version: Option<String>,
+    update_notice_version: Option<String>,
+    pub(crate) update_handoff: bool,
     pub(crate) storage: Storage,
     pub(crate) catalog: Catalog,
     pub(crate) folders: Vec<LibraryFolder>,
@@ -1426,6 +1449,19 @@ enum ExportMessage {
     Finished(Result<ExportOutcome, String>),
 }
 
+pub(crate) enum MediaDownloadEvent {
+    Progress(InstallProgress),
+    Finished(Result<media_install::InstallOutcome, String>),
+}
+
+/// Background media download state owned by the UI thread.
+pub(crate) struct MediaDownloadTask {
+    pub(crate) receiver: Receiver<MediaDownloadEvent>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) progress: Option<InstallProgress>,
+    pub(crate) error: Option<String>,
+}
+
 pub struct UploadView {
     pub id: String,
     pub title: String,
@@ -1450,10 +1486,49 @@ impl Studio {
     pub fn open(
         context: &eframe::CreationContext<'_>,
         root: &Path,
-        media: MediaTools,
+        media: MediaConfiguration,
         latest: bool,
         discover_common_folders: bool,
     ) -> Result<Self> {
+        let MediaConfiguration {
+            tools: media,
+            location: media_location,
+        } = media;
+        let media_health = media_install::quick_health(&media_location.directory);
+        let media_usable = media_health.usable();
+        let media_consent_open = !media_usable;
+        let media_health_rx = if matches!(media_health, MediaHealth::Checking) {
+            let directory = media_location.directory.clone();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("clip-media-verify".into())
+                .spawn(move || {
+                    // Let the first frames and the initial library page finish
+                    // before reading ~300 MB for verification.
+                    std::thread::sleep(Duration::from_millis(1_500));
+                    let _ = sender.send(media_install::check_health(&directory));
+                })
+                .ok();
+            Some(receiver)
+        } else {
+            None
+        };
+        let (updater, update_config, update_preferences, updater_error) = {
+            let repaint = context.egui_ctx.clone();
+            match updates::start(root, move || repaint.request_repaint()) {
+                Ok(updates::StartedUpdater {
+                    controller,
+                    config,
+                    preferences,
+                }) => (Some(controller), Some(config), preferences, None),
+                Err(error) => (
+                    None,
+                    None,
+                    UpdatePreferences::default(),
+                    Some(format!("{error:#}")),
+                ),
+            }
+        };
         ui::install_style(&context.egui_ctx);
         let storage = Storage::open(root)?;
         let preferences = storage
@@ -1487,23 +1562,30 @@ impl Studio {
             noisetoggle_clip_studio::notification::ShellNotifier::new(handle).ok()
         });
         let hotkeys = native::HotkeyPreferences::load(root).unwrap_or_default();
-        let (hardware_sender, hardware_rx) = mpsc::channel();
-        let probe = EncoderProbe::new(
-            media.ffmpeg.clone(),
-            media.ffprobe.clone(),
-            root.join("encoder-capabilities.json"),
-        );
-        std::thread::spawn(move || {
-            let result = probe
-                .load_or_probe(&AtomicBool::new(false))
-                .map_err(|error| error.to_string());
-            let _ = hardware_sender.send(result);
+        // Probing without the media runtime would only fail; wait until the
+        // user installs the components (the download path starts the probe).
+        let hardware_rx = media_usable.then(|| {
+            let (hardware_sender, hardware_rx) = mpsc::channel();
+            let probe = EncoderProbe::new(
+                media.ffmpeg.clone(),
+                media.ffprobe.clone(),
+                root.join("encoder-capabilities.json"),
+            );
+            std::thread::spawn(move || {
+                let result = probe
+                    .load_or_probe(&AtomicBool::new(false))
+                    .map_err(|error| error.to_string());
+                let _ = hardware_sender.send(result);
+            });
+            hardware_rx
         });
         let library_path = root.join("library.sqlite3");
         let mut catalog_options = CatalogOptions::new(media.ffprobe.clone());
         catalog_options.include_common_folders = discover_common_folders;
         catalog_options.watch = true;
-        catalog_options.initial_scan = true;
+        // Scanning needs FFprobe. With the runtime missing, keep the existing
+        // catalog visible and rescan once the components are installed.
+        catalog_options.initial_scan = media_usable;
         let catalog = Catalog::open(&library_path, catalog_options)?;
         let (catalog_monitor_tx, catalog_monitor_rx) = mpsc::channel();
         let catalog_monitor_cancel = Arc::new(AtomicBool::new(false));
@@ -1556,6 +1638,21 @@ impl Studio {
             root: root.to_path_buf(),
             profile_isolated: !discover_common_folders,
             media,
+            media_location,
+            media_health,
+            media_health_rx,
+            media_consent_open,
+            media_consent_dismissed: false,
+            media_error: None,
+            media_download: None,
+            updater,
+            update_config,
+            update_preferences,
+            updater_error,
+            update_install_error: None,
+            update_available_version: None,
+            update_notice_version: None,
+            update_handoff: false,
             storage,
             catalog,
             folders,
@@ -1680,7 +1777,7 @@ impl Studio {
             preview_host,
             notifier,
             hardware_catalog: None,
-            hardware_rx: Some(hardware_rx),
+            hardware_rx,
             export_tasks: Vec::new(),
             pending_exports: VecDeque::new(),
             queued_exports: VecDeque::new(),
@@ -1724,6 +1821,26 @@ impl Studio {
         studio.sync_hotkey_environment();
         studio.reload_page(false);
         studio.initialize_uploads();
+        // QA-only screenshot hook; has no effect unless the variable is set.
+        if let Some(zoom) = std::env::var_os("NOISETOGGLE_CLIP_STUDIO_QA_ZOOM")
+            && let Some(zoom) = zoom
+                .to_str()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|zoom| (0.1..=2.0).contains(zoom))
+        {
+            context.egui_ctx.set_zoom_factor(zoom);
+        }
+        if let Some(panel) = std::env::var_os("NOISETOGGLE_CLIP_STUDIO_QA_PANEL") {
+            match panel.to_str() {
+                Some("about") => {
+                    studio.tab = Tab::Settings;
+                    studio.media_consent_open = false;
+                    crate::ui::open_settings_about(&context.egui_ctx);
+                }
+                Some("media") => studio.media_consent_open = true,
+                _ => {}
+            }
+        }
         Ok(studio)
     }
 
@@ -2754,6 +2871,11 @@ impl Studio {
         upload: Option<UploadDetails>,
         options: &ExportOptions,
     ) -> Result<ExportPlan> {
+        if !self.media.ffmpeg.is_file() || !self.media.ffprobe.is_file() {
+            anyhow::bail!(
+                "FFmpeg is not installed. Add the media components in Settings › Media components."
+            );
+        }
         let Some(catalog) = self.hardware_catalog.as_ref() else {
             anyhow::bail!(
                 "Hardware capability verification is still running. Try again in a moment."
@@ -2835,6 +2957,10 @@ impl Studio {
     }
 
     fn begin_export(&mut self, plan: ExportPlan) -> Result<()> {
+        if !self.media.ffmpeg.is_file() || !self.media.ffprobe.is_file() {
+            self.require_media();
+            anyhow::bail!("FFmpeg is not installed. Add the media components to export video.");
+        }
         if self.export_tasks.len() >= self.preferences.concurrent_exports.clamp(1, 4) {
             self.pending_exports.push_back(plan);
             return Ok(());
@@ -3041,6 +3167,338 @@ impl Studio {
                     self.set_error("The FireShare connection test stopped unexpectedly");
                     self.connection_rx = None;
                 }
+            }
+        }
+    }
+
+    fn start_hardware_probe(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        let probe = EncoderProbe::new(
+            self.media.ffmpeg.clone(),
+            self.media.ffprobe.clone(),
+            self.root.join("encoder-capabilities.json"),
+        );
+        std::thread::spawn(move || {
+            let result = probe
+                .load_or_probe(&AtomicBool::new(false))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        self.hardware_rx = Some(receiver);
+    }
+
+    /// Starts the background media-runtime download after the user accepted
+    /// the consent panel. Never touches the network before this call.
+    pub fn start_media_download(&mut self) {
+        if self.media_download.is_some() {
+            return;
+        }
+        self.media_error = None;
+        let target = self.media_location.install_target.clone();
+        let temp_parent = target
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.root.join("media-download"));
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let spawned = std::thread::Builder::new()
+            .name("clip-media-download".into())
+            .spawn(move || {
+                let progress_sender = sender.clone();
+                let result = media_install::install_media(
+                    &target,
+                    &temp_parent,
+                    |progress| {
+                        let _ = progress_sender.send(MediaDownloadEvent::Progress(progress));
+                    },
+                    &worker_cancel,
+                )
+                .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(MediaDownloadEvent::Finished(result));
+            });
+        match spawned {
+            Ok(_) => {
+                self.media_download = Some(MediaDownloadTask {
+                    receiver,
+                    cancel,
+                    progress: None,
+                    error: None,
+                });
+            }
+            Err(error) => {
+                self.media_error = Some(format!("Could not start the media download: {error}"));
+            }
+        }
+    }
+
+    pub fn cancel_media_download(&mut self) {
+        if let Some(task) = &self.media_download {
+            task.cancel.store(true, Ordering::SeqCst);
+            self.set_status("Cancelling media download…".to_owned());
+        }
+    }
+
+    /// Ask the user for a folder that already contains the pinned binaries.
+    pub fn choose_media_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose the folder containing ffmpeg.exe, ffprobe.exe and mpv.exe")
+            .pick_folder()
+        else {
+            return;
+        };
+        match media_install::check_health(&folder) {
+            MediaHealth::Verified => {
+                self.media = MediaTools::from_directory(&folder);
+                self.media_location.directory = folder.clone();
+                self.media_location.install_target = folder;
+                self.media_health = MediaHealth::Verified;
+                self.media_error = None;
+                self.media_consent_open = false;
+                self.media_consent_dismissed = true;
+                self.rescan_library();
+                self.start_hardware_probe();
+                self.set_success("Media components verified".to_owned());
+            }
+            health => {
+                self.media_error = Some(format!("That folder is not usable: {}", health.summary()));
+                self.media_consent_open = true;
+            }
+        }
+    }
+
+    /// Refresh the media health and, when tools are unusable, open the
+    /// consent panel for a feature that needs them.
+    pub(crate) fn require_media(&mut self) {
+        self.media_health = media_install::quick_health(&self.media_location.directory);
+        if self.media_health.usable() {
+            return;
+        }
+        self.media_consent_dismissed = false;
+        self.media_consent_open = true;
+    }
+
+    fn finish_media_install(&mut self) {
+        self.media_health = MediaHealth::Verified;
+        self.media_error = None;
+        self.media_consent_open = false;
+        self.media_consent_dismissed = true;
+        self.media = MediaTools::from_directory(&self.media_location.install_target);
+        self.media_location.directory = self.media_location.install_target.clone();
+        self.rescan_library();
+        self.start_hardware_probe();
+        self.set_success("Media components installed and verified".to_owned());
+    }
+
+    fn poll_media(&mut self, context: &egui::Context) {
+        let verification = self
+            .media_health_rx
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match verification {
+            Some(Ok(health)) => {
+                self.media_health_rx = None;
+                let usable = health.usable();
+                self.media_health = health;
+                if !usable && !self.media_consent_dismissed {
+                    self.media_consent_open = true;
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.media_health_rx = None;
+                self.media_health = MediaHealth::Checking;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                context.request_repaint_after(Duration::from_millis(200));
+            }
+            None => {}
+        }
+
+        let mut events = Vec::new();
+        if let Some(task) = &self.media_download {
+            loop {
+                match task.receiver.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        events.push(MediaDownloadEvent::Finished(Err(
+                            "The media download worker stopped unexpectedly.".to_owned(),
+                        )));
+                        break;
+                    }
+                }
+            }
+        }
+        for event in events {
+            match event {
+                MediaDownloadEvent::Progress(progress) => {
+                    if let Some(task) = &mut self.media_download {
+                        task.progress = Some(progress);
+                        task.error = None;
+                    }
+                }
+                MediaDownloadEvent::Finished(result) => {
+                    let cancelled = self
+                        .media_download
+                        .as_ref()
+                        .is_some_and(|task| task.cancel.load(Ordering::Relaxed));
+                    self.media_download = None;
+                    match result {
+                        Ok(_) => self.finish_media_install(),
+                        Err(error) => {
+                            if cancelled {
+                                self.media_error = None;
+                                self.set_status("Media download cancelled".to_owned());
+                            } else {
+                                self.media_error = Some(error);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.media_download.is_some() {
+            context.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn poll_updates(&mut self, context: &egui::Context) {
+        let Some(status) = self.updater.as_ref().map(UpdateController::status) else {
+            return;
+        };
+        let safety = self.current_install_safety();
+        match &status {
+            UpdateStatus::Available(info) | UpdateStatus::Ready(info, _) => {
+                self.update_available_version = Some(info.version.to_string());
+                if let UpdateStatus::Ready(info, _) = &status {
+                    let key = info.version.to_string();
+                    if self.update_notice_version.as_deref() != Some(key.as_str()) {
+                        let notice = match self.update_preferences.install_mode {
+                            InstallMode::Ask => format!(
+                                "Clip Studio {} is ready to install. Open Settings › About & Updates to restart and update.",
+                                info.version
+                            ),
+                            InstallMode::Automatic if !safety.is_safe() => {
+                                "Update ready — will install when Clip Studio is idle or closed."
+                                    .to_owned()
+                            }
+                            InstallMode::Automatic => String::new(),
+                        };
+                        if !notice.is_empty() {
+                            self.update_notice_version = Some(key);
+                            self.set_status(notice);
+                        }
+                    }
+                }
+            }
+            UpdateStatus::UpToDate { .. } => {
+                self.update_available_version = None;
+            }
+            UpdateStatus::Downloading { .. } => {
+                context.request_repaint_after(Duration::from_millis(250));
+            }
+            _ => {}
+        }
+    }
+
+    /// Host-side install gate: exports/queues, uploads and unsaved edits.
+    pub(crate) fn current_install_safety(&self) -> InstallSafety {
+        InstallSafety {
+            export_running: !self.export_tasks.is_empty()
+                || !self.pending_exports.is_empty()
+                || !self.queued_exports.is_empty(),
+            upload_running: self.upload_jobs.iter().any(UploadJob::is_active),
+            unsaved_changes: self.draft_save_at.is_some(),
+        }
+    }
+
+    pub fn set_update_preferences(&mut self, preferences: UpdatePreferences) {
+        if preferences == self.update_preferences {
+            return;
+        }
+        self.update_preferences = preferences;
+        if let Err(error) = updates::save_preferences(&updates::state_dir(&self.root), &preferences)
+        {
+            self.set_error(format!("Save update preferences: {error:#}"));
+        }
+        if let Some(controller) = &self.updater {
+            controller.set_preferences(preferences);
+        }
+    }
+
+    pub fn check_for_updates(&mut self) {
+        self.update_install_error = None;
+        if let Some(controller) = &self.updater {
+            controller.check_now();
+        }
+    }
+
+    pub fn download_update(&mut self) {
+        if let Some(controller) = &self.updater {
+            controller.download_now();
+        }
+    }
+
+    /// Explicit "Restart and update": launches the installer with `--relaunch`
+    /// and closes normally. Refused while an export/upload runs or the edit is
+    /// dirty.
+    pub fn restart_and_update(&mut self, context: &egui::Context) -> Result<()> {
+        let safety = self.current_install_safety();
+        if !safety.is_safe() {
+            anyhow::bail!("{}", safety.reasons().join(" "));
+        }
+        let Some(controller) = &self.updater else {
+            anyhow::bail!("The updater is not available");
+        };
+        let UpdateStatus::Ready(release, package) = controller.status() else {
+            anyhow::bail!("No verified update is ready to install");
+        };
+        let Some(config) = self.update_config.clone() else {
+            anyhow::bail!("The updater is not available");
+        };
+        self.flush_pending_draft()?;
+        let safety = self.current_install_safety();
+        if !safety.is_safe() {
+            anyhow::bail!("{}", safety.reasons().join(" "));
+        }
+        updates::launch_installer(&config, &package, &release, true, std::process::id())?;
+        self.update_handoff = true;
+        self.update_install_error = None;
+        self.set_status("Restarting to finish the update…".to_owned());
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+        Ok(())
+    }
+
+    /// Automatic installation on a normal close. The app has already saved and
+    /// released its work before this runs; anything busy simply defers.
+    fn install_update_on_exit(&mut self) {
+        if self.update_handoff
+            || self.closing_after_cancel
+            || self.update_preferences.install_mode != InstallMode::Automatic
+        {
+            return;
+        }
+        let Some(controller) = &self.updater else {
+            return;
+        };
+        let UpdateStatus::Ready(release, package) = controller.status() else {
+            return;
+        };
+        let Some(config) = self.update_config.clone() else {
+            return;
+        };
+        if !self.current_install_safety().is_safe() {
+            return;
+        }
+        match updates::launch_installer(&config, &package, &release, false, std::process::id()) {
+            Ok(()) => self.update_handoff = true,
+            Err(error) => {
+                let message = format!("Could not start the update installer: {error}");
+                let _ = fs::write(
+                    updates::state_dir(&self.root).join("install-error.txt"),
+                    &message,
+                );
+                self.update_install_error = Some(message);
             }
         }
     }
@@ -4923,6 +5381,10 @@ impl Studio {
     }
 
     fn ensure_player(&mut self, clip: &Clip) -> Result<()> {
+        if !self.media.mpv.is_file() || !self.media_health.usable() {
+            self.require_media();
+            anyhow::bail!("mpv is not installed. Add the media components to preview video.");
+        }
         let Some(host) = &self.preview_host else {
             anyhow::bail!("The native preview surface is unavailable");
         };
@@ -7299,6 +7761,8 @@ impl Studio {
         self.poll_scan();
         self.poll_library_page();
         self.poll_hardware();
+        self.poll_media(context);
+        self.poll_updates(context);
         self.poll_export();
         self.poll_uploads();
         self.poll_player_start();
@@ -7581,7 +8045,11 @@ impl eframe::App for Studio {
         if let Some(placement) = crate::window_chrome::current_placement() {
             self.preferences.window = placement;
         }
-        let _ = self.save_project();
+        let saved = if self.project.is_some() {
+            self.save_project().is_ok()
+        } else {
+            true
+        };
         let _ = self.save_preferences();
         self.stop_playback();
         self.cancel_append();
@@ -7590,6 +8058,9 @@ impl eframe::App for Studio {
         }
         if let Some(host) = &mut self.preview_host {
             host.hide();
+        }
+        if saved {
+            self.install_update_on_exit();
         }
     }
 }

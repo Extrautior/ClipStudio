@@ -1,8 +1,9 @@
 use super::icons;
 use super::theme;
 use super::*;
-use crate::app::ExportOptions;
+use crate::app::{ExportOptions, format_bytes};
 use eframe::egui::vec2;
+use noisetoggle_clip_studio::media_install::{self, InstallStage, MediaHealth};
 
 const DIALOG_WIDTH: f32 = 440.0;
 const SHARE_DIALOG_WIDTH: f32 = 500.0;
@@ -16,6 +17,8 @@ pub(super) fn dialogs(studio: &mut Studio, context: &egui::Context) {
 
     if studio.confirm_exit {
         close_confirmation(studio, context);
+    } else if studio.media_consent_open {
+        media_consent_dialog(studio, context);
     } else if studio.export_confirmation.is_some() {
         heavy_export_confirmation(studio, context);
     } else if let Some(id) = studio.confirm_delete.clone() {
@@ -58,6 +61,154 @@ fn close_confirmation(studio: &mut Studio, context: &egui::Context) {
     } else if cancel_and_close {
         studio.request_cancel_and_close();
     }
+}
+
+/// Consent panel for the GPL media runtime. Nothing is downloaded until the
+/// user clicks the primary button; every action runs on a background thread.
+fn media_consent_dialog(studio: &mut Studio, context: &egui::Context) {
+    let downloading = studio.media_download.is_some();
+    let mut dismiss = false;
+    let mut download = false;
+    let mut cancel = false;
+    let mut choose = false;
+
+    let response = dialog_modal(context, "clip-studio-media-dialog", 560.0, |ui| {
+        dialog_header(
+            ui,
+            "Media components needed",
+            "Clip Studio needs FFmpeg/FFprobe (GPL-3.0, from GyanD's official GitHub mirror) and mpv (GPL-2.0+, from shinchiro's official builds) for video. They are not bundled.",
+        );
+        ui.label(theme::muted_text(format!(
+                "Download the verified builds once (about {}) from the publishers' official GitHub releases, or choose a folder that already contains the exact pinned files.",
+                format_bytes(media_install::total_download_size())
+            )));
+        ui.add_space(theme::S3);
+
+        for archive in media_install::MEDIA_ARCHIVES {
+            media_component_row(ui, archive);
+        }
+
+        if let MediaHealth::Invalid { problems } = &studio.media_health {
+            ui.add_space(theme::S2);
+            ui.label(theme::small_text(format!(
+                "The installed files do not match the published hashes: {}",
+                problems.join("; ")
+            )));
+        }
+
+        if let Some(task) = &studio.media_download {
+            ui.add_space(theme::S3);
+            if let Some(progress) = &task.progress {
+                let fraction = if progress.total == 0 {
+                    0.0
+                } else {
+                    (progress.received as f32 / progress.total as f32).clamp(0.0, 1.0)
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} ({}/{}) · {} of {}",
+                        match progress.stage {
+                            InstallStage::Downloading => "Downloading",
+                            InstallStage::Extracting => "Extracting",
+                            InstallStage::Installing => "Installing",
+                        },
+                        progress.archive,
+                        progress.archive_index,
+                        progress.archive_count,
+                        format_bytes(progress.received),
+                        format_bytes(progress.total),
+                    ))
+                    .font(theme::body())
+                    .color(theme::TEXT),
+                );
+                ui.add_space(theme::S2);
+                theme::progress_bar(ui, fraction, ui.available_width());
+            } else {
+                ui.horizontal(|ui| {
+                    theme::spinner(ui, 14.0);
+                    ui.label(theme::muted_text("Preparing the download…"));
+                });
+            }
+        } else if let Some(error) = &studio.media_error {
+            ui.add_space(theme::S2);
+            ui.label(
+                egui::RichText::new(error)
+                    .font(theme::small())
+                    .color(theme::DANGER),
+            );
+        }
+
+        dialog_actions(ui, |ui| {
+            if downloading {
+                if dialog_secondary_button(ui, "Cancel download").clicked() {
+                    cancel = true;
+                }
+            } else {
+                let label = if studio.media_error.is_some() {
+                    "Retry download"
+                } else {
+                    "Download media components"
+                };
+                if dialog_primary_button(ui, label).clicked() {
+                    download = true;
+                }
+                if dialog_secondary_button(ui, "Choose folder…").clicked() {
+                    choose = true;
+                }
+                if dialog_secondary_button(ui, "Not now").clicked() {
+                    dismiss = true;
+                }
+            }
+        });
+    });
+
+    if choose {
+        studio.choose_media_folder();
+    } else if download {
+        studio.start_media_download();
+    } else if cancel {
+        studio.cancel_media_download();
+    } else if dismiss || (response.should_close() && !downloading) {
+        studio.media_consent_open = false;
+        studio.media_consent_dismissed = true;
+        studio.media_error = None;
+    }
+}
+
+fn media_component_row(ui: &mut egui::Ui, archive: &media_install::MediaArchivePin) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} {}", archive.label, archive.version))
+                    .font(theme::semibold(theme::SIZE_BODY))
+                    .color(theme::TEXT),
+            );
+            ui.label(theme::small_text(format!(
+                "{} · {} · {}",
+                archive.license,
+                archive.publisher,
+                format_bytes(archive.size)
+            )));
+            ui.horizontal(|ui| {
+                external_link(ui, "Source", archive.source_url);
+                ui.label(theme::small_text("·"));
+                external_link(ui, "License", archive.license_url);
+            });
+        });
+    });
+    ui.add_space(theme::S2);
+}
+
+fn external_link(ui: &mut egui::Ui, label: &str, url: &str) -> egui::Response {
+    let response = ui.add(egui::Link::new(
+        egui::RichText::new(label)
+            .font(theme::small())
+            .color(theme::ACCENT),
+    ));
+    if response.clicked() {
+        super::open_external_link(url);
+    }
+    response
 }
 
 fn heavy_export_confirmation(studio: &mut Studio, context: &egui::Context) {

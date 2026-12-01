@@ -1,8 +1,11 @@
 use super::icons;
 use super::theme;
 use super::*;
-use crate::app::UploadView;
+use crate::app::{UploadView, format_bytes};
+use app_update::{InstallMode, UpdateStatus};
 use eframe::egui::vec2;
+use noisetoggle_clip_studio::media_install;
+use noisetoggle_clip_studio::updates;
 use std::path::PathBuf;
 
 const SETTINGS_CATEGORY_ID: &str = "clip-studio-settings-category";
@@ -268,16 +271,20 @@ enum SettingsCategory {
     Export,
     Fireshare,
     Advanced,
+    Media,
+    About,
 }
 
 impl SettingsCategory {
-    const ALL: [SettingsCategory; 6] = [
+    const ALL: [SettingsCategory; 8] = [
         SettingsCategory::General,
         SettingsCategory::RecordingFolders,
         SettingsCategory::Playback,
         SettingsCategory::Export,
         SettingsCategory::Fireshare,
         SettingsCategory::Advanced,
+        SettingsCategory::Media,
+        SettingsCategory::About,
     ];
 
     fn label(self) -> &'static str {
@@ -288,6 +295,8 @@ impl SettingsCategory {
             SettingsCategory::Export => "Export",
             SettingsCategory::Fireshare => "Fireshare",
             SettingsCategory::Advanced => "Advanced",
+            SettingsCategory::Media => "Media components",
+            SettingsCategory::About => "About & Updates",
         }
     }
 
@@ -299,6 +308,8 @@ impl SettingsCategory {
             SettingsCategory::Export => "Defaults for clips you export or share.",
             SettingsCategory::Fireshare => "Upload server, defaults and transfer settings.",
             SettingsCategory::Advanced => "Encoder selection and hardware verification.",
+            SettingsCategory::Media => "FFmpeg, FFprobe and mpv used for video.",
+            SettingsCategory::About => "Installed version, updates and release notes.",
         }
     }
 
@@ -310,8 +321,17 @@ impl SettingsCategory {
             SettingsCategory::Export => icons::EXPORT,
             SettingsCategory::Fireshare => icons::CLOUD_ARROW_UP,
             SettingsCategory::Advanced => icons::SLIDERS,
+            SettingsCategory::Media => icons::DOWNLOAD_SIMPLE,
+            SettingsCategory::About => icons::INFO,
         }
     }
+}
+
+/// QA-only entry point for screenshot automation.
+pub(super) fn open_settings_about(context: &egui::Context) {
+    context.data_mut(|data| {
+        data.insert_persisted(egui::Id::new(SETTINGS_CATEGORY_ID), SettingsCategory::About)
+    });
 }
 
 pub(super) fn settings(studio: &mut Studio, context: &egui::Context) {
@@ -376,6 +396,8 @@ pub(super) fn settings(studio: &mut Studio, context: &egui::Context) {
                         SettingsCategory::Export => settings_export(studio, ui),
                         SettingsCategory::Fireshare => settings_fireshare(studio, ui),
                         SettingsCategory::Advanced => settings_advanced(studio, ui),
+                        SettingsCategory::Media => settings_media(studio, ui),
+                        SettingsCategory::About => settings_about(studio, ui),
                     }
                     ui.add_space(theme::S5);
                 });
@@ -1251,4 +1273,299 @@ fn settings_advanced(studio: &mut Studio, ui: &mut egui::Ui) {
             ui.label(theme::small_text("Running real encoder smoke tests…"));
         });
     }
+}
+
+// ----------------------------------------------------------- media components --
+
+fn settings_media(studio: &mut Studio, ui: &mut egui::Ui) {
+    theme::section_title(ui, "Installed components");
+    let color = if studio.media_health.usable() {
+        theme::SUCCESS
+    } else {
+        theme::DANGER
+    };
+    ui.label(
+        RichText::new(studio.media_health.summary())
+            .font(theme::body())
+            .color(color),
+    );
+    ui.add_space(theme::S2);
+    theme::detail_row(
+        ui,
+        "Location",
+        &studio.media_location.directory.display().to_string(),
+    );
+    if !studio.media_location.fallback_dir.as_os_str().is_empty()
+        && studio.media_location.directory != studio.media_location.fallback_dir
+    {
+        theme::detail_row(
+            ui,
+            "Fallback",
+            &studio.media_location.fallback_dir.display().to_string(),
+        );
+    }
+
+    ui.add_space(theme::S3);
+    for archive in media_install::MEDIA_ARCHIVES {
+        ui.label(theme::small_text(format!(
+            "{} {} · {} · {}",
+            archive.label,
+            archive.version,
+            archive.license,
+            format_bytes(archive.size)
+        )));
+    }
+    ui.add_space(theme::S3);
+    ui.horizontal(|ui| {
+        if theme::secondary_button(ui, "Open download panel").clicked() {
+            studio.media_consent_dismissed = false;
+            studio.media_consent_open = true;
+            studio.media_error = None;
+        }
+        if theme::secondary_button(ui, "Choose folder…").clicked() {
+            studio.choose_media_folder();
+        }
+    });
+    if let Some(error) = &studio.media_error {
+        ui.add_space(theme::S2);
+        ui.label(
+            RichText::new(error)
+                .font(theme::small())
+                .color(theme::DANGER),
+        );
+    }
+    ui.add_space(theme::S2);
+    ui.label(theme::small_text(
+        "Clip Studio never redistributes these GPL programs. Downloads start only after you approve them, use HTTPS only and are checked against the published SHA-256 before any file is used.",
+    ));
+}
+
+// -------------------------------------------------------------- about & update --
+
+fn settings_about(studio: &mut Studio, ui: &mut egui::Ui) {
+    theme::section_title(ui, "Clip Studio");
+    theme::detail_row(ui, "Installed version", env!("CARGO_PKG_VERSION"));
+
+    let status = studio
+        .updater
+        .as_ref()
+        .map(|controller| controller.status());
+    let release = status.as_ref().and_then(|status| match status {
+        UpdateStatus::Available(info) | UpdateStatus::Ready(info, _) => Some(info),
+        _ => None,
+    });
+    theme::detail_row(
+        ui,
+        "Available version",
+        studio
+            .update_available_version
+            .as_deref()
+            .unwrap_or("None available"),
+    );
+    theme::detail_row(ui, "Status", &update_status_text(status.as_ref()));
+
+    ui.add_space(theme::S2);
+    let checking = matches!(status.as_ref(), Some(UpdateStatus::Checking));
+    ui.horizontal(|ui| {
+        let can_check = studio.updater.is_some() && !checking;
+        let check = ui
+            .add_enabled_ui(can_check, |ui| {
+                theme::secondary_button(ui, "Check for updates")
+            })
+            .inner;
+        if check.clicked() {
+            studio.check_for_updates();
+        }
+        if matches!(status.as_ref(), Some(UpdateStatus::Available(_)))
+            && !studio.update_preferences.auto_download
+            && theme::secondary_button(ui, "Download update").clicked()
+        {
+            studio.download_update();
+        }
+        let safe = studio.current_install_safety();
+        let ready = matches!(status.as_ref(), Some(UpdateStatus::Ready(_, _)));
+        let restart_enabled = ready && safe.is_safe() && !studio.update_handoff;
+        let restart = ui
+            .add_enabled_ui(restart_enabled, |ui| {
+                theme::secondary_button(ui, "Restart and update")
+            })
+            .inner;
+        if restart.clicked()
+            && let Err(error) = studio.restart_and_update(ui.ctx())
+        {
+            studio.set_error(error);
+        }
+    });
+
+    if ready_then_blocked(&status, studio) {
+        for reason in studio.current_install_safety().reasons() {
+            ui.label(
+                RichText::new(reason)
+                    .font(theme::small())
+                    .color(theme::DANGER),
+            );
+        }
+    }
+    if studio.update_handoff {
+        ui.label(
+            RichText::new("Restarting to finish the update…")
+                .font(theme::small())
+                .color(theme::SUCCESS),
+        );
+    }
+    if let Some(error) = &studio.update_install_error {
+        ui.label(
+            RichText::new(error)
+                .font(theme::small())
+                .color(theme::DANGER),
+        );
+    }
+
+    ui.add_space(theme::S3);
+    theme::divider(ui);
+    theme::section_title(ui, "Automatic updates");
+    let mut preferences = studio.update_preferences;
+    let mut changed = false;
+    changed |= theme::switch_row(
+        ui,
+        "Check automatically",
+        Some(
+            "About 15 seconds after opening when the last check is over six hours old, then every twelve hours while Clip Studio is open. Nothing runs when the app is closed.",
+        ),
+        &mut preferences.auto_check,
+    )
+    .changed();
+    changed |= theme::switch_row(
+        ui,
+        "Download automatically",
+        Some("Fetch and verify a new version in the background."),
+        &mut preferences.auto_download,
+    )
+    .changed();
+    ui.add_space(theme::S2);
+    ui.label(theme::label_text("When an update is ready"));
+    if theme::segmented(
+        ui,
+        &mut preferences.install_mode,
+        &[
+            (InstallMode::Automatic, "Automatic on exit"),
+            (InstallMode::Ask, "Ask first"),
+        ],
+    ) {
+        changed = true;
+    }
+    ui.label(theme::small_text(match preferences.install_mode {
+        InstallMode::Automatic => {
+            "Installs on a normal close, only when no export or upload is running and the open edit is saved. Never closes or discards work."
+        }
+        InstallMode::Ask => "Shows a notice and waits for you to restart and update.",
+    }));
+    if changed {
+        studio.set_update_preferences(preferences);
+    }
+
+    if let Some(release) = release {
+        ui.add_space(theme::S3);
+        theme::divider(ui);
+        theme::section_title(ui, "Release notes");
+        if release.notes.trim().is_empty() {
+            ui.label(theme::small_text("No release notes."));
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("clip-studio-update-notes")
+                .max_height(180.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(truncate_notes(&release.notes))
+                                .font(theme::body())
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        ui.add_space(theme::S2);
+        ui.horizontal(|ui| {
+            if release
+                .html_url
+                .starts_with("https://github.com/Extrautior/ClipStudio/releases/")
+            {
+                settings_link(ui, "View release", &release.html_url);
+            }
+            settings_link(ui, "GitHub repository", updates::REPOSITORY_URL);
+        });
+    }
+
+    if let Some(error) = &studio.updater_error {
+        ui.add_space(theme::S2);
+        ui.label(
+            RichText::new(error)
+                .font(theme::small())
+                .color(theme::DANGER),
+        );
+    }
+}
+
+fn ready_then_blocked(status: &Option<UpdateStatus>, studio: &Studio) -> bool {
+    matches!(status, Some(UpdateStatus::Ready(_, _))) && !studio.current_install_safety().is_safe()
+}
+
+fn update_status_text(status: Option<&UpdateStatus>) -> String {
+    match status {
+        None => "The updater is unavailable.".to_owned(),
+        Some(UpdateStatus::Idle) => "Not checked yet".to_owned(),
+        Some(UpdateStatus::Checking) => "Checking for updates…".to_owned(),
+        Some(UpdateStatus::UpToDate { checked_at }) => {
+            format!("Up to date · checked {checked_at}")
+        }
+        Some(UpdateStatus::Available(info)) => {
+            format!("Version {} is available", info.version)
+        }
+        Some(UpdateStatus::Downloading { received, total }) => {
+            let percent = if *total == 0 {
+                0
+            } else {
+                (received.saturating_mul(100) / total) as u32
+            };
+            format!(
+                "Downloading {percent}% · {} of {}",
+                format_bytes(*received),
+                format_bytes(*total)
+            )
+        }
+        Some(UpdateStatus::Ready(info, _)) => {
+            format!("Version {} is ready to install", info.version)
+        }
+        Some(UpdateStatus::Installing) => "Installing…".to_owned(),
+        Some(UpdateStatus::Error { message, retry_at }) => match retry_at {
+            Some(retry_at) => format!("{message} · retry after {retry_at}"),
+            None => message.clone(),
+        },
+        Some(UpdateStatus::Disabled) => "Automatic checks are off".to_owned(),
+    }
+}
+
+fn truncate_notes(notes: &str) -> String {
+    const LIMIT: usize = 8_000;
+    if notes.chars().count() <= LIMIT {
+        notes.to_owned()
+    } else {
+        let mut text = notes.chars().take(LIMIT).collect::<String>();
+        text.push('…');
+        text
+    }
+}
+
+fn settings_link(ui: &mut egui::Ui, label: &str, url: &str) -> egui::Response {
+    let response = ui.add(egui::Link::new(
+        RichText::new(label)
+            .font(theme::body())
+            .color(theme::ACCENT),
+    ));
+    if response.clicked() {
+        super::open_external_link(url);
+    }
+    response
 }

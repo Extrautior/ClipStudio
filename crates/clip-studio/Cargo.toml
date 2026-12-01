@@ -10,8 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+app-update = { path = "../app-update" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+semver = "1"
 notify = "8.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 walkdir = "2"
@@ -22,6 +25,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 chrono = {version = "0.4", features = ["serde"]}
 httpdate = "1"
 ttf-parser = "0.25.1"
+
+[dev-dependencies]
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }

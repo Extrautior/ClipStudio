@@ -15,6 +15,13 @@ mod window_chrome;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .any(|argument| argument == "--version")
+    {
+        println!("NoiseToggle Clip Studio {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Err(error) = run() {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         use windows::core::{PCWSTR, w};
@@ -35,7 +42,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(windows)]
 fn run() -> anyhow::Result<()> {
     use anyhow::{Context, bail};
-    use noisetoggle_clip_studio::storage::MediaTools;
+    use noisetoggle_clip_studio::media_install::MediaConfiguration;
     use std::path::PathBuf;
 
     let mut arguments = std::env::args_os().skip(1);
@@ -76,8 +83,8 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     };
     let media = match media {
-        Some(directory) => MediaTools::from_directory(&directory.canonicalize()?),
-        None => MediaTools::packaged()?,
+        Some(directory) => MediaConfiguration::explicit(directory.canonicalize()?),
+        None => MediaConfiguration::discover()?,
     };
     let rgba = image::load_from_memory(include_bytes!("../../../assets/noisetoggle-icon.png"))?
         .into_rgba8();
