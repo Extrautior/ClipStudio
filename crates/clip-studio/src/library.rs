@@ -4656,9 +4656,10 @@ mod tests {
             },
         )
         .unwrap();
-        let stale = catalog.recording_by_path(&path).unwrap().unwrap();
-        assert!(audio_tracks_need_reprobe(&stale.audio_tracks));
-
+        // Reopening also starts the background legacy-row migration, which may
+        // already have repaired the row on a fast machine, so the stale state
+        // is not asserted here. The on-demand refresh must produce the same
+        // healed names either way.
         let tracks = catalog.refresh_audio_tracks(&path).unwrap().unwrap();
         assert_eq!(
             tracks
