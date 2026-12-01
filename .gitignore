@@ -1,0 +1,12 @@
+/target/
+/publish/
+/dist/
+*.log
+*.sqlite3
+*.pdb
+!**/fixtures/**/*.pdb
+.env*
+*.key
+*.pem
+*.pfx
+update-signing*
