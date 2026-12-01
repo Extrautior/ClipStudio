@@ -364,9 +364,11 @@ mod tests {
             let mut buffer = [0u16; 4096];
             link.GetPath(&mut buffer, std::ptr::null_mut(), 0).unwrap();
             let end = buffer.iter().position(|unit| *unit == 0).unwrap();
+            // The shell may expand an 8.3 short TEMP path (e.g. RUNNER~1 on CI),
+            // so compare canonical paths rather than raw strings.
             assert_eq!(
-                PathBuf::from(String::from_utf16_lossy(&buffer[..end])),
-                target
+                fs::canonicalize(PathBuf::from(String::from_utf16_lossy(&buffer[..end]))).unwrap(),
+                fs::canonicalize(&target).unwrap()
             );
         }
 
