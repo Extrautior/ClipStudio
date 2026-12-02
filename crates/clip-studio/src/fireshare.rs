@@ -12,7 +12,10 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::OnceLock,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -557,6 +560,8 @@ pub enum FireshareError {
         received: Option<u32>,
         reason: String,
     },
+    /// The caller asked to stop while the request body was in flight.
+    Cancelled,
 }
 
 impl FireshareError {
@@ -655,6 +660,7 @@ impl fmt::Display for FireshareError {
                 }
                 write!(formatter, ": {reason}")
             }
+            Self::Cancelled => formatter.write_str("The upload was cancelled"),
         }
     }
 }
@@ -1103,6 +1109,26 @@ impl FireshareClient {
         })
     }
 
+    /// Plain-HTTP client for an in-process test server only. Never compiled
+    /// into a shipping binary.
+    #[cfg(test)]
+    pub(crate) fn for_local_testing(origin: &str, token: UploadToken) -> Self {
+        let url = Url::parse(origin).expect("valid test origin");
+        let http = blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(false)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("build test HTTP client");
+        Self {
+            server: ServerAddress(url),
+            token,
+            http,
+            site_config: OnceLock::new(),
+        }
+    }
+
     pub fn server(&self) -> &ServerAddress {
         &self.server
     }
@@ -1207,6 +1233,45 @@ impl FireshareClient {
         self.confirm_duplicate_outcome(outcome, media_type, &identity, &file_name)
     }
 
+    /// Streams one file and reports bytes as the request body reader is
+    /// consumed, which tracks the socket rather than the planned total.
+    ///
+    /// `cancelled` is shared with the caller; setting it aborts the reader and
+    /// the call returns [`FireshareError::Cancelled`].
+    pub fn upload_file_with_progress(
+        &self,
+        path: &Path,
+        media_type: MediaKind,
+        metadata: UploadMetadata,
+        identity: MediaHash,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<UploadOutcome, FireshareError> {
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload.mp4".into());
+        let reader = ProgressReader::new(file, length, progress, Arc::clone(&cancelled));
+        let part = Part::reader_with_length(reader, length).file_name(file_name.clone());
+        let form = metadata.into_form(Form::new()).part("file", part);
+        let url = self.server.with_fixed_path("/api/upload/token");
+        let body = match self.execute_multipart(url, form, "single upload") {
+            Ok(body) => body,
+            Err(error) => {
+                return Err(if cancelled.load(Ordering::Acquire) {
+                    FireshareError::Cancelled
+                } else {
+                    error
+                });
+            }
+        };
+        let outcome =
+            self.upload_outcome_from_body(body, media_type, identity.clone(), "single upload")?;
+        self.confirm_duplicate_outcome(outcome, media_type, &identity, &file_name)
+    }
+
     /// Sends exactly one numbered chunk. Callers must use parts sequentially.
     pub fn upload_chunk(
         &self,
@@ -1233,6 +1298,64 @@ impl FireshareClient {
         let form = metadata.clone().into_form(form);
         let url = self.server.with_fixed_path("/api/upload/token/chunked");
         let body = self.execute_multipart(url, form, "chunk upload")?;
+        self.finish_chunk_upload(body, plan, part)
+    }
+
+    /// Chunk variant of [`Self::upload_file_with_progress`]. The callback
+    /// reports bytes of this part handed to the transport.
+    pub fn upload_chunk_with_progress(
+        &self,
+        plan: &ChunkPlan,
+        part: u32,
+        bytes: Vec<u8>,
+        metadata: &UploadMetadata,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ChunkOutcome, FireshareError> {
+        let expected_len = plan.part_len(part)?;
+        if bytes.len() != expected_len {
+            return Err(FireshareError::InvalidInput(format!(
+                "Chunk {part} has {} bytes; expected {expected_len}",
+                bytes.len()
+            )));
+        }
+        let length = bytes.len() as u64;
+        let reader = ProgressReader::new(
+            io::Cursor::new(bytes),
+            length,
+            progress,
+            Arc::clone(&cancelled),
+        );
+        let blob = Part::reader_with_length(reader, length)
+            .file_name(format!("{}.part{part:04}", plan.check_sum()));
+        let form = Form::new()
+            .part("blob", blob)
+            .text("chunkPart", part.to_string())
+            .text("totalChunks", plan.total_chunks().to_string())
+            .text("checkSum", plan.check_sum().to_owned())
+            .text("fileName", plan.file_name().to_owned())
+            .text("fileSize", plan.file_size().to_string());
+        let form = metadata.clone().into_form(form);
+        let url = self.server.with_fixed_path("/api/upload/token/chunked");
+        let body = match self.execute_multipart(url, form, "chunk upload") {
+            Ok(body) => body,
+            Err(error) => {
+                return Err(if cancelled.load(Ordering::Acquire) {
+                    FireshareError::Cancelled
+                } else {
+                    error
+                });
+            }
+        };
+        self.finish_chunk_upload(body, plan, part)
+    }
+
+    fn finish_chunk_upload(
+        &self,
+        body: ResponseBody,
+        plan: &ChunkPlan,
+        part: u32,
+    ) -> Result<ChunkOutcome, FireshareError> {
         match body.status {
             StatusCode::ACCEPTED => {
                 let value: Value = body.json("chunk upload")?;
@@ -1546,6 +1669,54 @@ impl FireshareClient {
             }
             Err(_) => self.server.clone(),
         }
+    }
+}
+
+/// Reads a request body while reporting the bytes the transport consumed.
+///
+/// reqwest pulls from this reader as it writes the request, so the reported
+/// count reflects transmission (modulo the HTTP stack's small write buffer)
+/// rather than a pre-computed total. Cancellation aborts the read, which makes
+/// the transport return immediately instead of finishing the body.
+struct ProgressReader<R> {
+    inner: R,
+    total: u64,
+    sent: u64,
+    progress: Arc<dyn Fn(u64) + Send + Sync>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<R> ProgressReader<R> {
+    fn new(
+        inner: R,
+        total: u64,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            total,
+            sent: 0,
+            progress,
+            cancelled,
+        }
+    }
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ));
+        }
+        let read = self.inner.read(buffer)?;
+        if read > 0 {
+            self.sent = self.sent.saturating_add(read as u64).min(self.total);
+            (self.progress)(self.sent);
+        }
+        Ok(read)
     }
 }
 
@@ -2115,5 +2286,165 @@ mod tests {
         let error = body.json::<SiteConfig>("site configuration").unwrap_err();
         assert!(!error.to_string().contains(secret));
         assert!(error.to_string().contains("[REDACTED]"));
+    }
+
+    /// A local HTTP listener that accepts one multipart upload and reads the
+    /// body slowly, so a buffered client would finish instantly while a
+    /// streaming client's progress follows the socket.
+    #[test]
+    fn upload_progress_follows_bytes_the_socket_accepts() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+        use std::thread;
+        use std::time::Instant;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("slow.mp4");
+        let file_bytes = vec![0x5a_u8; 8 * 1024 * 1024];
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut headers = Vec::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    return 0;
+                }
+                headers.extend_from_slice(&buffer[..read]);
+                if let Some(position) = headers.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+            let text = String::from_utf8_lossy(&headers[..header_end]).to_ascii_lowercase();
+            if text.contains("expect: 100-continue") {
+                write!(stream, "HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+            }
+            let content_length = text
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<u64>().unwrap())
+                .unwrap();
+            // A single socket read can contain headers and the start of the
+            // body; those leftover bytes already count as transmitted.
+            let mut body_read = (headers.len() - header_end) as u64;
+            while body_read < content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                body_read += read as u64;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let body = r#"{"status":"accepted","media_type":"video","filename":"slow.mp4"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            body_read
+        });
+
+        let client = FireshareClient::for_local_testing(
+            &format!("http://{address}"),
+            UploadToken::new("fsk_test_token").unwrap(),
+        );
+        let identity = media_identity(&path).unwrap();
+        let samples = Arc::new(Mutex::new(Vec::<(Instant, u64)>::new()));
+        let sink = Arc::clone(&samples);
+        let progress: Arc<dyn Fn(u64) + Send + Sync> =
+            Arc::new(move |sent: u64| sink.lock().unwrap().push((Instant::now(), sent)));
+        let outcome = client
+            .upload_file_with_progress(
+                &path,
+                MediaKind::Video,
+                UploadMetadata::default(),
+                identity,
+                progress,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        assert!(matches!(outcome, UploadOutcome::Accepted(_)));
+        let body_read = server.join().unwrap();
+        assert!(
+            body_read > file_bytes.len() as u64,
+            "the multipart body includes the file plus form framing"
+        );
+
+        let samples = samples.lock().unwrap().clone();
+        assert!(
+            samples.len() >= 3,
+            "progress must be reported while the body streams; got {} samples",
+            samples.len()
+        );
+        assert!(
+            samples
+                .iter()
+                .all(|(_, sent)| *sent <= file_bytes.len() as u64)
+        );
+        assert_eq!(
+            samples.last().unwrap().1,
+            file_bytes.len() as u64,
+            "the final count is the whole file"
+        );
+        let distinct = samples
+            .iter()
+            .map(|(_, sent)| *sent)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(distinct.len() >= 3, "progress advanced incrementally");
+        let span = samples
+            .last()
+            .unwrap()
+            .0
+            .duration_since(samples.first().unwrap().0);
+        assert!(
+            span >= Duration::from_millis(50),
+            "progress spanned real transmission, not an instant buffer: {span:?}"
+        );
+    }
+
+    #[test]
+    fn pre_cancelled_upload_returns_cancelled() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cancel.mp4");
+        std::fs::write(&path, vec![1_u8; 16 * 1024]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = stream.flush();
+                let _ = stream.read(&mut buffer);
+            }
+        });
+        let client = FireshareClient::for_local_testing(
+            &format!("http://{address}"),
+            UploadToken::new("fsk_test_token").unwrap(),
+        );
+        let identity = media_identity(&path).unwrap();
+        let error = client
+            .upload_file_with_progress(
+                &path,
+                MediaKind::Video,
+                UploadMetadata::default(),
+                identity,
+                Arc::new(|_sent: u64| {}),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap_err();
+        assert!(matches!(error, FireshareError::Cancelled));
+        let _ = server.join();
     }
 }

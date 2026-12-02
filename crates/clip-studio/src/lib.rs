@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod companion_audio;
 pub mod export;
 pub mod fireshare;
 pub mod fonts;
@@ -12,6 +13,7 @@ pub mod notification;
 #[cfg(windows)]
 pub mod playback;
 pub mod project;
+pub mod projects;
 pub mod queue;
 pub mod selection;
 pub mod storage;

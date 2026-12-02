@@ -1,3 +1,5 @@
+mod qa;
+
 use anyhow::{Context, Result, anyhow};
 use eframe::egui::{self, TextureHandle};
 use noisetoggle_clip_studio::cache::{
@@ -29,7 +31,10 @@ use noisetoggle_clip_studio::playback::{
 use noisetoggle_clip_studio::project::{
     AudioRemovalScope, AudioTrackSettings, BlurRegion, Project, Segment, TextOverlay,
 };
-use noisetoggle_clip_studio::queue::{UploadJob, UploadQueue, UploadQueueConfig, UploadRequest};
+use noisetoggle_clip_studio::queue::{
+    DeliveryOption, JobId, JobStage, RenderUploadRequest, UploadJob, UploadQueue,
+    UploadQueueConfig, UploadRequest,
+};
 use noisetoggle_clip_studio::selection::{TimelineItem, TimelineSelection};
 use noisetoggle_clip_studio::storage::{MediaTools, Storage};
 use noisetoggle_clip_studio::updates::{self, InstallSafety};
@@ -140,6 +145,8 @@ pub enum LibraryScope {
     Favorites,
     Recent,
     Shared,
+    /// Saved edits with real changes (the Editor's drafts).
+    Projects,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -613,6 +620,16 @@ pub struct Studio {
     pub(crate) upload_jobs: Vec<UploadJob>,
     upload_events: Option<Receiver<noisetoggle_clip_studio::queue::UploadNotification>>,
     known_upload_states: HashMap<String, noisetoggle_clip_studio::queue::UploadStatus>,
+    /// Smoothed transfer speed per active job, keyed by job id.
+    upload_speeds: HashMap<String, UploadSpeedSample>,
+    /// Share links cached from `upload_shares` so drawing never queries SQLite.
+    persisted_shares: Vec<(String, String)>,
+    /// Last submit signature and time, so a double-click cannot queue twice.
+    last_upload_submit: Option<(Instant, String)>,
+    /// "Upload original" choice shown on the Uploads page when the recording
+    /// has a separate microphone file.
+    pub(crate) pending_original_upload: Option<PendingOriginalUpload>,
+    combined_original_tasks: Vec<CombinedOriginalTask>,
     pub(crate) token_present: bool,
     connection_rx: Option<Receiver<Result<FireshareConnection, String>>>,
     pub(crate) fireshare_folders: Vec<String>,
@@ -623,7 +640,11 @@ pub struct Studio {
     pub(crate) share_confirmation: Option<ShareConfirmation>,
     preview_export_options: Option<ExportOptions>,
     pub(crate) rename_target: Option<String>,
+    /// Recordings hidden with "Remove from library", listed for restore.
+    pub(crate) removed_recordings: Option<Vec<noisetoggle_clip_studio::library::Recording>>,
     pub(crate) rename_text: String,
+    /// Rename dialog: also rename the file on disk (default off).
+    pub(crate) rename_also_file: bool,
     pub(crate) date_edit_id: Option<String>,
     pub(crate) date_edit_text: String,
     pub(crate) game_edit_id: Option<String>,
@@ -644,6 +665,8 @@ pub struct Studio {
     closing_after_cancel: bool,
     cancel_deadline: Option<Instant>,
     continue_jobs_then_exit: bool,
+    /// QA-only screenshot script; `None` unless its environment variable is set.
+    qa: Option<qa::QaScript>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1326,6 +1349,15 @@ pub struct TimelineSegmentPreview {
     cached_thumbnails: Vec<(MediaTime, PathBuf)>,
     waveform_source: Option<SourceStamp>,
     waveform_track: Option<u32>,
+    /// File that actually carries `waveform_track`: the video, or a companion
+    /// microphone file. Defaults to `waveform_source`.
+    waveform_track_source: Option<SourceStamp>,
+    /// Companion (separate-file) sources by track id. Only files that exist at
+    /// preview-build time appear.
+    companion_sources: HashMap<u32, SourceStamp>,
+    /// Companion `(offset_ms, duration_ms)` by track id, used to slice its
+    /// waveform window in the companion file's own timebase.
+    companion_windows: HashMap<u32, (i64, u64)>,
     track_waveforms: HashMap<u32, Vec<Peak>>,
     waveform_start_ms: u64,
     waveform_end_ms: u64,
@@ -1354,6 +1386,10 @@ struct TimelinePreviewKey {
     source_duration_ms: u64,
     waveform_track: Option<u32>,
     waveform_tracks: Vec<u32>,
+    /// Identity of every companion file, so replacing or removing one rebuilds
+    /// the preview (and its waveform) instead of reusing stale peaks. The last
+    /// entry is `offset_ms`, part of the waveform window.
+    companions: Vec<(u32, PathBuf, u64, i64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1433,6 +1469,9 @@ pub(crate) struct ExportPlan {
     project: Project,
     settings: ExportSettings,
     upload: Option<UploadDetails>,
+    delivery: DeliveryOption,
+    /// Set when this plan creates an upload job before rendering.
+    job_id: Option<JobId>,
 }
 
 pub struct ExportTask {
@@ -1442,6 +1481,40 @@ pub struct ExportTask {
     receiver: Receiver<ExportMessage>,
     clip_id: String,
     upload: Option<UploadDetails>,
+    job_id: Option<JobId>,
+}
+
+/// A smoothed live transfer sample for one active job.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UploadSpeedSample {
+    at: Instant,
+    bytes: u64,
+    speed_bps: f64,
+}
+
+/// A running "original + microphone" combine whose output feeds an upload job.
+struct CombinedOriginalTask {
+    job_id: JobId,
+    clip_id: String,
+    receiver: mpsc::Receiver<std::result::Result<PathBuf, String>>,
+}
+
+/// Recording whose separate microphone file needs an "Upload original" choice.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingOriginalUpload {
+    pub clip_id: String,
+    pub title: String,
+    pub companion: PathBuf,
+    pub companion_audio: noisetoggle_clip_studio::companion_audio::CompanionAudio,
+}
+
+/// How a job's temporary export ended up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportDisposition {
+    /// A managed temporary export still exists (failed/cancelled or cleanup could not run).
+    Kept,
+    /// The managed temporary export was removed after a confirmed upload.
+    Removed,
 }
 
 enum ExportMessage {
@@ -1465,9 +1538,22 @@ pub(crate) struct MediaDownloadTask {
 pub struct UploadView {
     pub id: String,
     pub title: String,
-    pub status: String,
+    /// Fine-grained phase label shown to the user.
+    pub stage_label: &'static str,
+    pub stage: JobStage,
     pub detail: String,
     pub fraction: f32,
+    /// The job has no reliable total yet; draw an indeterminate bar.
+    pub indeterminate: bool,
+    pub delivery: DeliveryOption,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub speed_bps: Option<u64>,
+    pub error: Option<String>,
+    pub share_url: Option<String>,
+    pub export_disposition: Option<ExportDisposition>,
+    pub cleanup_warning: Option<String>,
+    pub can_reveal: bool,
     pub can_retry: bool,
     pub can_cancel: bool,
     pub can_pause: bool,
@@ -1786,6 +1872,12 @@ impl Studio {
             upload_jobs: Vec::new(),
             upload_events: None,
             known_upload_states: HashMap::new(),
+            upload_speeds: HashMap::new(),
+            persisted_shares: Vec::new(),
+            last_upload_submit: None,
+            pending_original_upload: None,
+            combined_original_tasks: Vec::new(),
+            removed_recordings: None,
             token_present: false,
             connection_rx: None,
             fireshare_folders: Vec::new(),
@@ -1797,6 +1889,7 @@ impl Studio {
             preview_export_options: None,
             rename_target: None,
             rename_text: String::new(),
+            rename_also_file: false,
             date_edit_id: None,
             date_edit_text: String::new(),
             game_edit_id: None,
@@ -1817,6 +1910,7 @@ impl Studio {
             closing_after_cancel: false,
             cancel_deadline: None,
             continue_jobs_then_exit: false,
+            qa: qa::QaScript::from_env(),
         };
         studio.sync_hotkey_environment();
         studio.reload_page(false);
@@ -1883,6 +1977,27 @@ impl Studio {
             clip.id,
             clip.audio_tracks
         );
+        // Re-check the file before building the project: the stored status may
+        // be stale after a folder removal, disconnect or external replacement.
+        match self.catalog.resolve_source(&clip.id) {
+            Ok(source) if source.exists && source.identity_matches => clip.path = source.path,
+            Ok(source) if source.exists => {
+                self.set_error(
+                    "The recording was replaced on disk. Rescan the library before opening it.",
+                );
+                return;
+            }
+            Ok(_) => {
+                self.set_error(
+                    "The recording file is missing. Reconnect the drive or remove the entry from the library.",
+                );
+                return;
+            }
+            Err(error) => {
+                self.set_error(format!("Could not open the recording: {error}"));
+                return;
+            }
+        }
         if let Err(error) = self.flush_pending_draft() {
             self.set_error(error);
             return;
@@ -2019,13 +2134,130 @@ impl Studio {
     }
 
     fn load_project(&self, clip: &Clip) -> Result<Project> {
-        if let Some(draft) = self.storage.load_draft::<Project>(&clip.id)?
+        if let Some(mut draft) = self.storage.load_draft::<Project>(&clip.id)?
             && !draft.segments.is_empty()
         {
+            self.apply_recording_companion(&mut draft, clip);
+            noisetoggle_clip_studio::project::refresh_companions(&mut draft);
             draft.validate()?;
             return Ok(draft);
         }
-        Ok(Self::fresh_project(clip))
+        let mut project = Self::fresh_project(clip);
+        self.apply_recording_companion(&mut project, clip);
+        noisetoggle_clip_studio::project::refresh_companions(&mut project);
+        Ok(project)
+    }
+
+    /// Restores the recording's recording-owned microphone file onto the
+    /// project's own segments.
+    ///
+    /// The association lives in two places: the library row (automatic
+    /// detection) and each segment (the draft, which also keeps a manual
+    /// choice). Reconciling here means an old draft gains the microphone, a
+    /// moved/replaced file updates its identity, and a manual choice is never
+    /// overwritten by automatic detection. `refresh_companions` then marks a
+    /// missing file unavailable without dropping the association.
+    fn apply_recording_companion(&self, project: &mut Project, clip: &Clip) {
+        let Ok(Some(recording)) = self.catalog.recording(&clip.id) else {
+            return;
+        };
+        let path = recording.path.clone();
+        noisetoggle_clip_studio::project::reconcile_recording_companion(
+            project,
+            &path,
+            recording.companion_audio,
+        );
+    }
+
+    /// Opens an edit by recording id even when that recording is not on the
+    /// current library page (removed folders and excluded rows keep drafts).
+    pub(crate) fn open_recording_edit(&mut self, recording_id: &str) -> Result<()> {
+        self.open_recording_edit_with(recording_id, None)
+    }
+
+    fn open_recording_edit_with(&mut self, recording_id: &str, clip: Option<Clip>) -> Result<()> {
+        let injected = !self.clips.iter().any(|clip| clip.id == recording_id);
+        if injected {
+            let clip = match clip {
+                Some(clip) => clip,
+                None => self.recording_clip_for_edit(recording_id)?,
+            };
+            self.clips.push(clip);
+        }
+        self.open_editor(recording_id);
+        if injected {
+            self.clips.retain(|clip| clip.id != recording_id);
+            if self.selected.as_deref() == Some(recording_id) {
+                self.selected = None;
+            }
+        }
+        if self.project_clip.as_deref() == Some(recording_id) {
+            Ok(())
+        } else {
+            Err(anyhow!("Could not open this saved edit"))
+        }
+    }
+
+    /// A clip for opening an edit whose recording may no longer be in the
+    /// library. Falls back to the draft's own source metadata so an orphaned
+    /// saved edit still opens (and reports a missing file) instead of failing.
+    fn recording_clip_for_edit(&self, recording_id: &str) -> Result<Clip> {
+        if let Some(recording) = self.catalog.recording(recording_id)? {
+            return Ok(clip_from_recording(recording));
+        }
+        let project = self
+            .storage
+            .load_draft::<Project>(recording_id)?
+            .with_context(|| format!("Recording {recording_id} is no longer in the library"))?;
+        clip_from_saved_project(recording_id, &project)
+            .with_context(|| format!("Saved edit {recording_id} has no source recording"))
+    }
+
+    /// Opens a saved edit from the Projects scope or the context menu.
+    pub(crate) fn open_saved_project(&mut self, recording_id: &str) -> Result<()> {
+        if !self.storage.has_draft(recording_id)? {
+            anyhow::bail!("There is no saved edit for this recording");
+        }
+        self.open_recording_edit(recording_id)
+    }
+
+    /// Discards a recording's saved draft and opens the untouched original.
+    /// Only the draft row is deleted; recording files and exports are kept.
+    pub(crate) fn discard_saved_edit_and_open_new(&mut self, recording_id: &str) -> Result<()> {
+        self.flush_pending_draft()?;
+        if self.project_clip.as_deref() == Some(recording_id) {
+            self.start_new_edit()?;
+            // `start_new_edit` schedules a write of the new default project;
+            // the user chose to discard, so cancel it and remove the row.
+            self.draft_save_at = None;
+            self.storage.delete_draft(recording_id)?;
+            return Ok(());
+        }
+        // Capture a clip before deleting the draft: when the library row is
+        // gone, the draft itself is the only remaining source metadata.
+        let fallback = if self.clips.iter().any(|clip| clip.id == recording_id) {
+            None
+        } else {
+            self.recording_clip_for_edit(recording_id).ok()
+        };
+        self.storage.delete_draft(recording_id)?;
+        self.open_recording_edit_with(recording_id, fallback)
+    }
+
+    /// Removes only the saved draft row. When that recording is open, the
+    /// in-memory edit stays visible but any pending autosave is cancelled so
+    /// the removed row is not recreated immediately.
+    pub(crate) fn remove_saved_edit(&mut self, recording_id: &str) -> Result<()> {
+        let removed = self.storage.delete_draft(recording_id)?;
+        if self.project_clip.as_deref() == Some(recording_id) {
+            self.draft_save_at = None;
+        }
+        if removed {
+            self.set_success("Saved edit removed");
+        } else {
+            self.set_status("There was no saved edit to remove");
+        }
+        Ok(())
     }
 
     /// Re-reads the open recording's probed stream names after a background
@@ -2045,8 +2277,16 @@ impl Studio {
             &recording.audio_tracks,
         );
         let healed = adopt_source_audio_names(project, &recording.path, &sources);
-        if healed {
-            // Persist the names the background migration just recovered.
+        // A recording whose microphone file was detected, replaced or removed
+        // since the draft was written heals here too.
+        let companion_healed = noisetoggle_clip_studio::project::reconcile_recording_companion(
+            project,
+            &recording.path,
+            recording.companion_audio.clone(),
+        );
+        let companion_refreshed = noisetoggle_clip_studio::project::refresh_companions(project);
+        if healed || companion_healed || companion_refreshed {
+            // Persist the names/association the background migration recovered.
             self.draft_save_at = Some(Instant::now() + Duration::from_millis(180));
         }
     }
@@ -2078,7 +2318,9 @@ impl Studio {
         let Some(clip) = self.editor_clip().cloned() else {
             anyhow::bail!("Open a recording in the editor before starting a new edit");
         };
-        let fresh = Self::fresh_project(&clip);
+        let mut fresh = Self::fresh_project(&clip);
+        self.apply_recording_companion(&mut fresh, &clip);
+        noisetoggle_clip_studio::project::refresh_companions(&mut fresh);
         let Some(project) = self.project.as_mut() else {
             anyhow::bail!("No editing project is open");
         };
@@ -2202,6 +2444,7 @@ impl Studio {
             }
         };
         let mut config = UploadQueueConfig::new(self.preferences.fireshare_url.clone());
+        config.temp_export_root = Some(self.root.join("temp-exports"));
         if self.preferences.chunk_bytes > 0 {
             config.chunk_size = self.preferences.chunk_bytes;
         }
@@ -2415,6 +2658,22 @@ impl Studio {
             }
         }
         self.upload_jobs = jobs;
+        self.persisted_shares = self
+            .uploads
+            .as_ref()
+            .and_then(|queue| queue.list_shares().ok())
+            .map(|shares| {
+                shares
+                    .into_iter()
+                    .map(|share| {
+                        (
+                            share.title.unwrap_or_else(|| "Shared recording".to_owned()),
+                            share.url,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.uploads_revision = self.uploads_revision.wrapping_add(1);
     }
 
@@ -2423,10 +2682,27 @@ impl Studio {
         path: PathBuf,
         details: UploadDetails,
         clip_id: &str,
+        delivery: DeliveryOption,
     ) -> Result<()> {
-        let Some(queue) = &self.uploads else {
+        let Some(queue) = self.uploads.as_ref() else {
             anyhow::bail!("Configure a FireShare server and save an upload token first")
         };
+        let signature = format!("{}|{}|{}", path.display(), clip_id, delivery.as_str());
+        if self
+            .last_upload_submit
+            .as_ref()
+            .is_some_and(|(at, previous)| {
+                *previous == signature && at.elapsed() < Duration::from_millis(800)
+            })
+        {
+            return Ok(());
+        }
+        self.last_upload_submit = Some((Instant::now(), signature));
+        if let Some(existing) = queue.active_job_for_source(&path)? {
+            self.focus_upload_job(existing.as_str());
+            self.set_status("That upload is already running.".to_owned());
+            return Ok(());
+        }
         let mut request = UploadRequest::new(path);
         request.source_clip_id = Some(clip_id.to_owned());
         request.title = Some(details.title);
@@ -2434,6 +2710,7 @@ impl Studio {
         request.game_id = details.game_id;
         request.game = details.game;
         request.tag_ids = details.tag_ids;
+        request.delivery = delivery;
         let job = queue.enqueue(request)?;
         let _ = self.catalog.set_upload_state(
             clip_id,
@@ -2447,8 +2724,104 @@ impl Studio {
             clip.share_url = None;
         }
         self.refresh_uploads();
-        self.set_success(format!("Upload queued as {}", job.as_str()));
+        self.focus_upload_job(job.as_str());
+        self.set_success("Upload queued. Follow it on the Uploads page.".to_owned());
         Ok(())
+    }
+
+    /// Switches to Uploads and marks the job as the current focus without
+    /// touching the editor project, playback, or any unsaved edits.
+    fn focus_upload_job(&mut self, id: &str) {
+        self.tab = Tab::Uploads;
+        self.set_status(format!("Upload {id} is in progress"));
+    }
+
+    /// Opens Explorer with the retained managed export selected.
+    pub fn reveal_retained_export(&mut self, id: &str) {
+        let Some(job) = self.upload_jobs.iter().find(|job| job.id.as_str() == id) else {
+            return;
+        };
+        let Some(path) = job.owned_export_path.as_deref() else {
+            return;
+        };
+        if !path.exists() {
+            self.set_error("The retained export is no longer on disk.");
+            return;
+        }
+        // Explorer selects the file when it is passed after /select,.
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+
+    /// Removes owned temporary exports of failed or cancelled jobs.
+    pub fn cleanup_retained_exports(&mut self) {
+        let Some(queue) = self.uploads.as_ref() else {
+            return;
+        };
+        match queue.cleanup_retained_exports() {
+            Ok(report) => {
+                let removed = report.removed.len();
+                if let Some((_, reason)) = report.skipped.first() {
+                    self.set_error(format!("Removed {removed} retained export(s). {}", reason));
+                } else if report.warnings.is_empty() {
+                    self.set_success(format!(
+                        "Removed {removed} retained export{}",
+                        if removed == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.set_status(format!(
+                        "Removed {removed} retained export(s). {}",
+                        report.warnings.join(" ")
+                    ));
+                }
+                self.refresh_uploads();
+            }
+            Err(error) => self.set_error(format!("{error:#}")),
+        }
+    }
+
+    /// Deletes completed job rows. The files themselves are never touched.
+    pub fn clear_completed_uploads(&mut self) {
+        let Some(queue) = self.uploads.as_ref() else {
+            return;
+        };
+        match queue.clear_completed_jobs() {
+            Ok(0) => self.set_status("No completed uploads to clear.".to_owned()),
+            Ok(removed) => {
+                self.set_success(format!(
+                    "Cleared {removed} completed upload{}",
+                    if removed == 1 { "" } else { "s" }
+                ));
+                self.known_upload_states.clear();
+                self.refresh_uploads();
+            }
+            Err(error) => self.set_error(format!("{error:#}")),
+        }
+    }
+
+    pub fn retained_export_count(&self) -> usize {
+        self.upload_jobs
+            .iter()
+            .filter(|job| {
+                job.owned_export_path.as_deref().is_some_and(Path::exists)
+                    && matches!(
+                        job.status,
+                        noisetoggle_clip_studio::queue::UploadStatus::Failed
+                            | noisetoggle_clip_studio::queue::UploadStatus::Canceled
+                    )
+            })
+            .count()
+    }
+
+    pub fn completed_upload_count(&self) -> usize {
+        self.upload_jobs
+            .iter()
+            .filter(|job| {
+                job.status == noisetoggle_clip_studio::queue::UploadStatus::Completed
+                    && job.owned_export_path.is_none()
+            })
+            .count()
     }
 
     pub fn start_original_upload(&mut self) {
@@ -2470,10 +2843,238 @@ impl Studio {
             self.set_error("The recording to upload is no longer in the library.");
             return;
         };
+        // Re-check the disk rather than trusting a possibly stale stored status.
+        let source = self
+            .catalog
+            .resolve_source(clip_id)
+            .ok()
+            .filter(|source| source.exists && source.identity_matches)
+            .map(|source| source.path);
+        let Some(source) = source else {
+            self.set_error(
+                "The recording file is missing or was replaced; rescan it before uploading.",
+            );
+            return;
+        };
+        if let Some(existing) = self.uploads.as_ref().and_then(|queue| {
+            queue
+                .active_job_for_clip(clip_id, DeliveryOption::UploadOriginal)
+                .ok()
+                .flatten()
+        }) {
+            self.focus_upload_job(existing.as_str());
+            self.set_status("That recording is already uploading.".to_owned());
+            return;
+        }
+        // The catalog stores the positively identified separate microphone
+        // (`Recording::companion_audio`); ambiguous files are never attached.
+        let companion_audio = self
+            .catalog
+            .recording(clip_id)
+            .ok()
+            .flatten()
+            .and_then(|recording| recording.companion_audio)
+            .filter(|companion| companion.path.is_file());
+        if let Some(companion_audio) = companion_audio {
+            self.pending_original_upload = Some(PendingOriginalUpload {
+                clip_id: clip.id.clone(),
+                title: clip.title.clone(),
+                companion: companion_audio.path.clone(),
+                companion_audio,
+            });
+            self.tab = Tab::Uploads;
+            self.set_status("Choose how the microphone track should be handled.".to_owned());
+            return;
+        }
         let details = self.default_upload_details(&clip);
-        if let Err(error) = self.enqueue_upload(clip.path.clone(), details, &clip.id) {
+        if let Err(error) =
+            self.enqueue_upload(source, details, &clip.id, DeliveryOption::UploadOriginal)
+        {
             self.set_error(error);
         }
+    }
+
+    /// Confirms "Upload original video only" for a recording with a separate
+    /// microphone file.
+    pub fn confirm_original_upload_without_microphone(&mut self) {
+        let Some(pending) = self.pending_original_upload.take() else {
+            return;
+        };
+        let Some(clip) = self
+            .clips
+            .iter()
+            .find(|clip| clip.id == pending.clip_id)
+            .cloned()
+        else {
+            self.set_error("The recording to upload is no longer in the library.");
+            return;
+        };
+        let source = self
+            .catalog
+            .resolve_source(&clip.id)
+            .ok()
+            .filter(|source| source.exists && source.identity_matches)
+            .map(|source| source.path);
+        let Some(source) = source else {
+            self.set_error("The recording file is missing or was replaced.");
+            return;
+        };
+        let details = self.default_upload_details(&clip);
+        if let Err(error) =
+            self.enqueue_upload(source, details, &clip.id, DeliveryOption::UploadOriginal)
+        {
+            self.set_error(error);
+        }
+    }
+
+    /// Confirms "Upload with microphone". This needs the combined-original
+    /// export path (W7: `export::combined_original_job`).
+    pub fn confirm_original_upload_with_microphone(&mut self) {
+        let Some(pending) = self.pending_original_upload.take() else {
+            return;
+        };
+        if let Err(error) = self.begin_combined_original_upload(pending) {
+            self.set_error(format!("{error:#}"));
+        }
+    }
+
+    /// Creates a job-owned copy of the original recording with its separate
+    /// microphone mixed in (video stream-copied), then uploads that copy. The
+    /// untouched original and the microphone file are never modified; the
+    /// temporary copy is removed by the queue only after a confirmed upload.
+    fn begin_combined_original_upload(&mut self, pending: PendingOriginalUpload) -> Result<()> {
+        if !self.media.ffmpeg.is_file() {
+            self.require_media();
+            anyhow::bail!(
+                "FFmpeg is not installed. Add the media components to combine the microphone."
+            );
+        }
+        let Some(clip) = self
+            .clips
+            .iter()
+            .find(|clip| clip.id == pending.clip_id)
+            .cloned()
+        else {
+            anyhow::bail!("The recording to upload is no longer in the library.");
+        };
+        let source = self
+            .catalog
+            .resolve_source(&clip.id)
+            .ok()
+            .filter(|source| source.exists && source.identity_matches)
+            .map(|source| source.path)
+            .context("The recording file is missing or was replaced.")?;
+        self.upload_request_ready()?;
+        let Some(queue) = self.uploads.as_ref() else {
+            anyhow::bail!("Configure FireShare and save an upload token first");
+        };
+        let job_id = JobId::new();
+        let directory = self.root.join("temp-exports").join(job_id.as_str());
+        fs::create_dir_all(&directory)?;
+        let destination = directory.join(format!("{}.mp4", export_stem(&clip.title)));
+        let job = noisetoggle_clip_studio::export::combined_original_job(
+            &source,
+            &pending.companion_audio,
+            &destination,
+        )?;
+        let details = self.default_upload_details(&clip);
+        queue.enqueue_render(
+            job_id.clone(),
+            RenderUploadRequest {
+                planned_path: destination,
+                source_clip_id: Some(clip.id.clone()),
+                title: Some(details.title.clone()),
+                folder: details.folder.clone(),
+                game_id: details.game_id,
+                game: details.game.clone(),
+                tag_ids: details.tag_ids.clone(),
+                last_modified_ms: None,
+                delivery: DeliveryOption::UploadOriginal,
+                owned: true,
+            },
+        )?;
+        let ffmpeg = self.media.ffmpeg.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(job.run(&ffmpeg).map_err(|error| format!("{error:#}")));
+        });
+        self.combined_original_tasks.push(CombinedOriginalTask {
+            job_id: job_id.clone(),
+            clip_id: clip.id.clone(),
+            receiver,
+        });
+        self.refresh_uploads();
+        self.focus_upload_job(job_id.as_str());
+        self.tab = Tab::Uploads;
+        self.set_status(format!(
+            "Combining the microphone into {} for upload",
+            clip.title
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn open_removed_recordings(&mut self) {
+        match self.catalog.excluded_recordings() {
+            Ok(recordings) => self.removed_recordings = Some(recordings),
+            Err(error) => self.set_error(format!("{error:#}")),
+        }
+    }
+
+    pub(crate) fn restore_removed_recording(&mut self, id: &str) {
+        match self.catalog.restore_excluded(id) {
+            Ok(()) => {
+                if let Some(list) = self.removed_recordings.as_mut() {
+                    list.retain(|recording| recording.id != id);
+                }
+                self.reload_page(false);
+                self.set_success("Recording restored to the library".to_owned());
+            }
+            Err(error) => self.set_error(format!("{error:#}")),
+        }
+    }
+
+    fn poll_combined_original_uploads(&mut self) {
+        let mut finished = Vec::new();
+        self.combined_original_tasks
+            .retain(|task| match task.receiver.try_recv() {
+                Ok(result) => {
+                    finished.push((task.job_id.clone(), task.clip_id.clone(), result));
+                    false
+                }
+                Err(mpsc::TryRecvError::Empty) => true,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished.push((
+                        task.job_id.clone(),
+                        task.clip_id.clone(),
+                        Err("The microphone combine worker stopped unexpectedly".to_owned()),
+                    ));
+                    false
+                }
+            });
+        for (job_id, clip_id, result) in finished {
+            let Some(queue) = self.uploads.as_ref() else {
+                continue;
+            };
+            match result {
+                Ok(path) => match queue.settle_render(&job_id, &path, Some(&clip_id)) {
+                    Ok(true) => self.set_success(
+                        "Microphone combined. Uploading the recording to Fireshare.".to_owned(),
+                    ),
+                    Ok(false) => self.set_status("Upload cancelled".to_owned()),
+                    Err(error) => self.set_error(format!("{error:#}")),
+                },
+                Err(error) => {
+                    let _ = queue.fail_render(&job_id, error.clone(), false);
+                    self.set_error(error);
+                }
+            }
+            self.refresh_uploads();
+        }
+    }
+
+    pub fn cancel_original_upload_choice(&mut self) {
+        self.pending_original_upload = None;
+        self.set_status("Upload cancelled".to_owned());
     }
 
     fn default_upload_details(&self, clip: &Clip) -> UploadDetails {
@@ -2494,10 +3095,20 @@ impl Studio {
     }
 
     pub fn upload_views(&self) -> Vec<UploadView> {
-        self.upload_jobs.iter().map(Self::upload_view).collect()
+        self.upload_jobs
+            .iter()
+            .map(|job| self.upload_view(job))
+            .collect()
     }
 
     pub fn cancel_upload_id(&mut self, id: &str) {
+        // A job in its render phase is owned by an export task, not by the
+        // upload worker; cancel that render first so the file stops growing.
+        for task in &self.export_tasks {
+            if task.job_id.as_ref().is_some_and(|job| job.as_str() == id) {
+                task.cancellation.cancel();
+            }
+        }
         let result = self.uploads.as_ref().and_then(|queue| {
             self.upload_jobs
                 .iter()
@@ -2519,6 +3130,12 @@ impl Studio {
         else {
             return;
         };
+        if !job.request.source_path.is_file() {
+            self.set_error(
+                "The export for this upload is gone, so it cannot be retried. Export or share the recording again.",
+            );
+            return;
+        }
         let mut request = sanitize_retry_request(job.request.clone(), &self.fireshare_games);
         if request.source_clip_id.is_none() {
             request.source_clip_id = self
@@ -2567,8 +3184,17 @@ impl Studio {
         }
     }
 
-    fn upload_view(job: &UploadJob) -> UploadView {
+    fn upload_view(&self, job: &UploadJob) -> UploadView {
+        use noisetoggle_clip_studio::queue::UploadStatus;
         let metrics = job.metrics();
+        let live = self
+            .uploads
+            .as_ref()
+            .and_then(|queue| queue.live_progress(&job.id));
+        let render_task = self
+            .export_tasks
+            .iter()
+            .find(|task| task.job_id.as_ref() == Some(&job.id));
         let title = job
             .share_title
             .as_deref()
@@ -2582,44 +3208,137 @@ impl Studio {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "Recording".to_owned());
-        let detail = if job.status == noisetoggle_clip_studio::queue::UploadStatus::Uploading {
-            format!(
-                "{} of {} · {}{}",
-                format_bytes(metrics.uploaded_bytes),
-                format_bytes(metrics.total_bytes),
-                metrics
-                    .speed_bps
-                    .map_or("speed unavailable".to_owned(), |speed| format!(
+
+        let mut bytes_sent = live.map_or(job.uploaded_bytes, |value| value.uploaded_bytes);
+        let mut total_bytes = live.map_or(metrics.total_bytes, |value| value.total_bytes);
+        if total_bytes == 0 {
+            total_bytes = metrics.total_bytes.max(job.source_size);
+        }
+        bytes_sent = bytes_sent.min(total_bytes.max(bytes_sent));
+        let mut fraction = if total_bytes > 0 {
+            (bytes_sent as f32 / total_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            metrics.progress
+        };
+        let mut indeterminate = total_bytes == 0 && job.stage.is_active();
+        if job.status == UploadStatus::Processing && total_bytes == 0 {
+            indeterminate = true;
+        }
+
+        let stage = job.stage;
+        let mut render_message: Option<(f32, String, Option<u64>)> = None;
+        if let Some(task) = render_task
+            && stage == JobStage::Rendering
+        {
+            let percent = task.progress.percent.clamp(0.0, 100.0);
+            fraction = percent / 100.0;
+            indeterminate = false;
+            render_message = Some((percent, task.progress.message.clone(), task.progress.eta_ms));
+        }
+
+        let sample = self.upload_speeds.get(job.id.as_str());
+        let speed_bps = sample
+            .map(|sample| sample.speed_bps.round().max(0.0) as u64)
+            .filter(|speed| *speed > 0)
+            .or(job.speed_bps);
+        let eta_seconds = if let Some(speed) = speed_bps.filter(|speed| *speed > 0) {
+            let remaining = total_bytes.saturating_sub(bytes_sent);
+            (remaining > 0).then(|| remaining.div_ceil(speed))
+        } else {
+            job.eta_seconds
+        };
+
+        let stage_label = if job.status == UploadStatus::Paused {
+            "Paused"
+        } else {
+            stage.label()
+        };
+        let detail = if let Some((percent, ref message, eta)) = render_message {
+            let mut text = format!("{percent:.0}% · {message}");
+            if let Some(eta) = eta {
+                text.push_str(&format!(" · {} left", format_duration(eta)));
+            }
+            text
+        } else if job.stage == JobStage::Rendering {
+            "Preparing the render".to_owned()
+        } else {
+            match job.status {
+                UploadStatus::Uploading => format!(
+                    "{} of {} · {}{}",
+                    format_bytes(bytes_sent),
+                    format_bytes(total_bytes),
+                    speed_bps.map_or("Measuring speed".to_owned(), |speed| format!(
                         "{}/s",
                         format_bytes(speed)
                     )),
-                metrics.eta_seconds.map_or(String::new(), |seconds| format!(
-                    " · {}",
-                    format_duration(seconds.saturating_mul(1_000))
-                )),
-            )
-        } else if let Some(error) = &job.error {
-            error.clone()
-        } else if let Some(url) = &job.share_url {
-            url.clone()
-        } else {
-            format!("{} · {}", job.status, format_bytes(metrics.total_bytes))
+                    eta_seconds.map_or(String::new(), |seconds| format!(
+                        " · {} left",
+                        format_duration(seconds.saturating_mul(1_000))
+                    )),
+                ),
+                UploadStatus::Processing => {
+                    "Upload sent. Waiting for Fireshare to verify the clip.".to_owned()
+                }
+                UploadStatus::Completed => job
+                    .share_url
+                    .clone()
+                    .unwrap_or_else(|| "Upload complete".to_owned()),
+                UploadStatus::Failed => job
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Upload failed.".to_owned()),
+                UploadStatus::Canceled => "Cancelled.".to_owned(),
+                UploadStatus::Paused => "Paused. Resume when you are ready.".to_owned(),
+                UploadStatus::Pending => {
+                    format!("{} · {}", stage.label(), format_bytes(total_bytes))
+                }
+            }
         };
+
+        let source_exists = job.request.source_path.is_file();
+        let owned_exists = job.owned_export_path.as_deref().is_some_and(Path::exists);
+        let owns_export = job.delivery.uses_owned_export()
+            || job.owned_export_path.is_some()
+            || job.owned_export_retained;
+        let export_disposition = if owns_export {
+            match job.status {
+                UploadStatus::Completed => Some(if job.owned_export_path.is_some() {
+                    ExportDisposition::Kept
+                } else {
+                    ExportDisposition::Removed
+                }),
+                UploadStatus::Failed | UploadStatus::Canceled if owned_exists => {
+                    Some(ExportDisposition::Kept)
+                }
+                _ if job.owned_export_retained => Some(ExportDisposition::Kept),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         UploadView {
             id: job.id.as_str().to_owned(),
             title,
-            status: job.status.to_string(),
+            stage_label,
+            stage,
             detail,
-            fraction: metrics.progress,
-            can_retry: matches!(
-                job.status,
-                noisetoggle_clip_studio::queue::UploadStatus::Failed
-                    | noisetoggle_clip_studio::queue::UploadStatus::Canceled
-            ),
-            can_cancel: job.is_active()
-                || job.status == noisetoggle_clip_studio::queue::UploadStatus::Paused,
-            can_pause: job.is_active(),
-            can_resume: job.status == noisetoggle_clip_studio::queue::UploadStatus::Paused,
+            fraction,
+            indeterminate,
+            delivery: job.delivery,
+            bytes_sent,
+            total_bytes,
+            speed_bps,
+            error: job.error.clone().filter(|error| !error.trim().is_empty()),
+            share_url: job.share_url.clone(),
+            export_disposition,
+            cleanup_warning: job.cleanup_warning.clone(),
+            can_reveal: owned_exists,
+            can_retry: matches!(job.status, UploadStatus::Failed | UploadStatus::Canceled)
+                && source_exists,
+            can_cancel: job.is_active() || job.status == UploadStatus::Paused,
+            can_pause: job.is_active() && stage != JobStage::Rendering,
+            can_resume: job.status == UploadStatus::Paused,
         }
     }
 
@@ -2702,7 +3421,8 @@ impl Studio {
     }
 
     pub fn completed_shares(&self) -> Vec<(String, String)> {
-        self.upload_jobs
+        let mut shares = self
+            .upload_jobs
             .iter()
             .filter_map(|job| {
                 job.share_url.clone().map(|url| {
@@ -2715,7 +3435,17 @@ impl Studio {
                     (title, url)
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // Share links are persisted independently of job history, so clearing
+        // completed rows never loses a link. The cache is refreshed with the
+        // job list so drawing never queries SQLite.
+        for (title, url) in &self.persisted_shares {
+            if shares.iter().any(|(_, existing)| existing == url) {
+                continue;
+            }
+            shares.push((title.clone(), url.clone()));
+        }
+        shares
     }
 
     pub fn request_share(&mut self) {
@@ -2751,11 +3481,36 @@ impl Studio {
         }
     }
 
-    pub fn confirm_configured_export(&mut self, confirmation: ShareConfirmation, share: bool) {
-        if share && let Err(error) = self.upload_request_ready() {
+    pub fn confirm_configured_export(
+        &mut self,
+        confirmation: ShareConfirmation,
+        delivery: DeliveryOption,
+    ) {
+        if delivery.is_upload()
+            && let Err(error) = self.upload_request_ready()
+        {
             self.set_error(error);
             return;
         }
+        // Double-clicking the primary button must not queue two renders.
+        let submit_signature = format!(
+            "{}|{}|{}|{}|{}",
+            confirmation.clip_id,
+            delivery.as_str(),
+            confirmation.options.preset,
+            confirmation.options.codec,
+            confirmation.options.quality
+        );
+        if self
+            .last_upload_submit
+            .as_ref()
+            .is_some_and(|(at, previous)| {
+                *previous == submit_signature && at.elapsed() < Duration::from_millis(800)
+            })
+        {
+            return;
+        }
+        self.last_upload_submit = Some((Instant::now(), submit_signature));
         if self.project_clip.as_deref() != Some(confirmation.clip_id.as_str()) {
             self.set_error(
                 "The editor selection changed. Review the share again before exporting.",
@@ -2773,7 +3528,7 @@ impl Studio {
         if !confirmation.title.trim().is_empty() {
             clip.title = confirmation.title.trim().to_owned();
         }
-        let upload = share.then(|| UploadDetails {
+        let upload = delivery.is_upload().then(|| UploadDetails {
             title: clip.title.clone(),
             folder: Some(confirmation.folder).filter(|folder| !folder.trim().is_empty()),
             game_id: if confirmation.game_explicit {
@@ -2787,7 +3542,7 @@ impl Studio {
                 .filter(|game| !game.trim().is_empty()),
             tag_ids: confirmation.tag_ids,
         });
-        match self.build_export_plan(clip, project, upload, &confirmation.options) {
+        match self.build_export_plan(clip, project, upload, &confirmation.options, delivery) {
             Ok(plan) => self.request_export(plan),
             Err(error) => self.set_error(error),
         }
@@ -2802,7 +3557,13 @@ impl Studio {
             self.set_error("No editing project is open");
             return;
         };
-        match self.build_export_plan(clip, project, None, &(&self.preferences).into()) {
+        match self.build_export_plan(
+            clip,
+            project,
+            None,
+            &(&self.preferences).into(),
+            DeliveryOption::SaveToDisk,
+        ) {
             Ok(plan) => self.request_export(plan),
             Err(error) => self.set_error(error),
         }
@@ -2813,6 +3574,18 @@ impl Studio {
             && let Err(error) = self.upload_request_ready()
         {
             self.set_error(error);
+            return;
+        }
+        if plan.delivery.is_upload()
+            && let Some(existing) = self.uploads.as_ref().and_then(|queue| {
+                queue
+                    .active_job_for_clip(&plan.clip_id, plan.delivery)
+                    .ok()
+                    .flatten()
+            })
+        {
+            self.focus_upload_job(existing.as_str());
+            self.set_status("That recording is already rendering or uploading.".to_owned());
             return;
         }
         if native::fullscreen_game_active() {
@@ -2870,6 +3643,7 @@ impl Studio {
         project: Project,
         upload: Option<UploadDetails>,
         options: &ExportOptions,
+        delivery: DeliveryOption,
     ) -> Result<ExportPlan> {
         if !self.media.ffmpeg.is_file() || !self.media.ffprobe.is_file() {
             anyhow::bail!(
@@ -2917,12 +3691,23 @@ impl Studio {
         if self.profile_isolated && output_preferences.output_directory.as_os_str().is_empty() {
             output_preferences.output_directory = self.root.join("exports");
         }
-        let destination = unique_export_path(&output_preferences, &clip);
+        // A share-only job renders into a directory that belongs to the job.
+        // Nothing else is ever recorded as owned or eligible for cleanup.
+        let job_id = delivery.is_upload().then(JobId::new);
+        let destination = if delivery == DeliveryOption::ShareOnly {
+            let job_id = job_id.as_ref().expect("share-only plans carry a job id");
+            let directory = self.root.join("temp-exports").join(job_id.as_str());
+            directory.join(format!("{}.mp4", export_stem(&clip.title)))
+        } else {
+            unique_export_path(&output_preferences, &clip)
+        };
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         let settings = ExportSettings {
-            require_output_file: upload.is_none(),
+            // Share-only must materialize a copy; uploading and deleting the
+            // original recording is never allowed.
+            require_output_file: !delivery.is_upload() || delivery == DeliveryOption::ShareOnly,
             destination,
             preset: parse_preset(&options.preset),
             codec,
@@ -2953,6 +3738,8 @@ impl Studio {
             project,
             settings,
             upload,
+            delivery,
+            job_id,
         })
     }
 
@@ -2968,6 +3755,38 @@ impl Studio {
         if plan.upload.is_some() {
             self.upload_request_ready()?;
         }
+        // Create the durable job before rendering so Uploads can show the
+        // Rendering stage and a restart reports an interrupted render.
+        let mut created_render_job = false;
+        if let Some(id) = plan.job_id.clone() {
+            let Some(queue) = self.uploads.as_ref() else {
+                anyhow::bail!("Configure FireShare and save an upload token first");
+            };
+            let details = plan.upload.clone();
+            let request = RenderUploadRequest {
+                planned_path: plan.settings.destination.clone(),
+                source_clip_id: Some(plan.clip_id.clone()),
+                title: details
+                    .as_ref()
+                    .map(|details| details.title.clone())
+                    .or_else(|| Some(plan.label.clone())),
+                folder: details.as_ref().and_then(|details| details.folder.clone()),
+                game_id: details.as_ref().and_then(|details| details.game_id),
+                game: details.as_ref().and_then(|details| details.game.clone()),
+                tag_ids: details
+                    .as_ref()
+                    .map(|details| details.tag_ids.clone())
+                    .unwrap_or_default(),
+                last_modified_ms: None,
+                delivery: plan.delivery,
+                owned: plan.delivery == DeliveryOption::ShareOnly,
+            };
+            queue.enqueue_render(id, request)?;
+            created_render_job = true;
+        }
+        if created_render_job {
+            self.refresh_uploads();
+        }
         let ffmpeg = self.media.ffmpeg.clone();
         let ffprobe = self.media.ffprobe.clone();
         let cancellation = CancellationToken::default();
@@ -2979,7 +3798,10 @@ impl Studio {
             project,
             settings,
             upload,
+            delivery: _,
+            job_id,
         } = plan;
+        let has_upload_job = job_id.is_some();
         let total_ms = project.duration_ms();
         let worker_project = project;
         std::thread::spawn(move || {
@@ -3011,8 +3833,16 @@ impl Studio {
             receiver,
             clip_id,
             upload,
+            job_id,
         });
-        self.set_status(format!("Exporting {label}"));
+        if has_upload_job {
+            // The job is accepted; show its live render/upload state. The
+            // editor project, edits and playhead are untouched.
+            self.tab = Tab::Uploads;
+            self.set_status(format!("Rendering {label} for upload"));
+        } else {
+            self.set_status(format!("Exporting {label}"));
+        }
         Ok(())
     }
 
@@ -3033,6 +3863,7 @@ impl Studio {
     }
 
     fn poll_export(&mut self) {
+        self.poll_combined_original_uploads();
         if !native::fullscreen_game_active() {
             while let Some(plan) = self.queued_exports.pop_front() {
                 if let Err(error) = self.begin_export(plan) {
@@ -3065,24 +3896,64 @@ impl Studio {
             let task = self.export_tasks.remove(index);
             match result {
                 Ok(outcome) => {
-                    self.set_success(format!(
-                        "Export complete · {} · {}",
-                        outcome
-                            .output_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Video saved"),
-                        outcome.encoder.as_deref().unwrap_or("Original video")
-                    ));
-                    if !self.closing_after_cancel
-                        && let Some(upload) = task.upload
-                        && let Err(error) =
-                            self.enqueue_upload(outcome.output_path, upload, &task.clip_id)
-                    {
-                        self.set_error(error);
+                    if let Some(job_id) = task.job_id.clone() {
+                        let settled = self.uploads.as_ref().map(|queue| {
+                            queue.settle_render(&job_id, &outcome.output_path, Some(&task.clip_id))
+                        });
+                        match settled {
+                            Some(Ok(true)) => {
+                                self.focus_upload_job(job_id.as_str());
+                                self.set_success(
+                                    "Export complete. Uploading the clip to Fireshare.".to_owned(),
+                                );
+                                self.refresh_uploads();
+                            }
+                            Some(Ok(false)) => {
+                                // The job was cancelled while the file was
+                                // finalizing; its owned copy is already gone.
+                                self.set_status("Export cancelled".to_owned());
+                                self.refresh_uploads();
+                            }
+                            Some(Err(error)) => {
+                                self.set_error(format!("{error:#}"));
+                                self.refresh_uploads();
+                            }
+                            None => {}
+                        }
+                    } else {
+                        self.set_success(format!(
+                            "Export complete · {} · {}",
+                            outcome
+                                .output_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("Video saved"),
+                            outcome.encoder.as_deref().unwrap_or("Original video")
+                        ));
+                        if !self.closing_after_cancel
+                            && let Some(upload) = task.upload
+                            && let Err(error) = self.enqueue_upload(
+                                outcome.output_path,
+                                upload,
+                                &task.clip_id,
+                                DeliveryOption::SaveAndShare,
+                            )
+                        {
+                            self.set_error(error);
+                        }
                     }
                 }
                 Err(error) => {
+                    if let Some(job_id) = task.job_id.clone() {
+                        if let Some(queue) = self.uploads.as_ref() {
+                            let _ = queue.fail_render(
+                                &job_id,
+                                error.clone(),
+                                task.cancellation.is_cancelled(),
+                            );
+                        }
+                        self.refresh_uploads();
+                    }
                     if task.cancellation.is_cancelled() {
                         self.set_status("Export cancelled".to_owned());
                     } else {
@@ -3131,7 +4002,63 @@ impl Studio {
         }
     }
 
+    /// Smooths the transfer speed over roughly the last few seconds. Sampling
+    /// reads the transport's live byte counter, so the figure follows actual
+    /// transmission instead of the planned total.
+    fn sample_upload_speeds(&mut self) {
+        use noisetoggle_clip_studio::queue::UploadStatus;
+        let now = Instant::now();
+        let samples = self
+            .upload_jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.status,
+                    UploadStatus::Uploading | UploadStatus::Processing
+                )
+            })
+            .filter_map(|job| {
+                self.uploads
+                    .as_ref()
+                    .and_then(|queue| queue.live_progress(&job.id))
+                    .map(|progress| (job.id.as_str().to_owned(), progress.uploaded_bytes))
+            })
+            .collect::<Vec<_>>();
+        let mut active = HashSet::new();
+        for (id, bytes) in samples {
+            active.insert(id.clone());
+            match self.upload_speeds.get_mut(&id) {
+                Some(sample) => {
+                    let elapsed = now.duration_since(sample.at).as_secs_f64();
+                    if elapsed >= 0.25 {
+                        let delta = bytes.saturating_sub(sample.bytes) as f64;
+                        let instant = delta / elapsed;
+                        sample.speed_bps = if sample.speed_bps <= 0.0 {
+                            instant
+                        } else {
+                            sample.speed_bps * 0.7 + instant * 0.3
+                        };
+                        sample.at = now;
+                        sample.bytes = bytes;
+                    }
+                }
+                None => {
+                    self.upload_speeds.insert(
+                        id,
+                        UploadSpeedSample {
+                            at: now,
+                            bytes,
+                            speed_bps: 0.0,
+                        },
+                    );
+                }
+            }
+        }
+        self.upload_speeds.retain(|id, _| active.contains(id));
+    }
+
     fn poll_uploads(&mut self) {
+        self.sample_upload_speeds();
         let mut received_event = false;
         if let Some(receiver) = &self.upload_events {
             while receiver.try_recv().is_ok() {
@@ -3688,6 +4615,16 @@ impl Studio {
             .filter_map(|segment| SourceStamp::read(&segment.path).ok())
             .map(|source| source.path)
             .collect();
+        // Companion microphone files are their own waveform sources.
+        for segment in &segments {
+            for track in &segment.audio_tracks {
+                if let Some(companion) = &track.companion
+                    && let Ok(source) = SourceStamp::read(&companion.path)
+                {
+                    keep.insert(source.path);
+                }
+            }
+        }
         // Independent audio clips share the same waveform cache, so their
         // pending requests must survive a preview refresh too.
         if let Some(project) = &self.project {
@@ -3723,6 +4660,23 @@ impl Studio {
             }
         };
         preview.waveform_source = Some(source.clone());
+        // Companion microphone files are their own sources: remember each
+        // file's stamp and timebase so its row slices the right peaks.
+        for track in &segment.audio_tracks {
+            let Some(companion) = &track.companion else {
+                continue;
+            };
+            preview
+                .companion_windows
+                .insert(track.track_id, (companion.offset_ms, companion.duration_ms));
+            if !track.companion_unavailable
+                && let Ok(companion_source) = SourceStamp::read(&companion.path)
+            {
+                preview
+                    .companion_sources
+                    .insert(track.track_id, companion_source);
+            }
+        }
         preview.thumbnails = reusable_timeline_thumbnails(reusable, &source, segment);
         // Thumbnails already on disk are a few kilobytes from the cache
         // volume: hand them to the decoder immediately instead of queueing
@@ -3754,15 +4708,28 @@ impl Studio {
             preview.thumbnail_retry_at = Some(Instant::now() + Duration::from_millis(300));
         }
         if let Some(track) = segment.audio_tracks.iter().find(|track| track.enabled) {
+            // The summary row may be a companion file rather than the video.
+            let (track_source, decode_stream) = if track.is_companion() {
+                match preview.companion_sources.get(&track.track_id) {
+                    Some(companion_source) => (companion_source.clone(), 0),
+                    None => {
+                        preview.waveform_error = Some("Microphone file unavailable".to_owned());
+                        return preview;
+                    }
+                }
+            } else {
+                (source.clone(), track.track_id)
+            };
             preview.waveform_track = Some(track.track_id);
+            preview.waveform_track_source = Some(track_source.clone());
             let key = TimelineWaveformKey {
-                source: source.clone(),
+                source: track_source.clone(),
                 track_id: track.track_id,
             };
             // A waveform already on disk appears without waiting for the
             // analysis gate; generating a missing one still reads the source.
             if !self.timeline_waveforms.contains_key(&key)
-                && let Ok(Some(waveform)) = self.cache.cached_waveform(&source, track.track_id)
+                && let Ok(Some(waveform)) = self.cache.cached_waveform(&track_source, decode_stream)
             {
                 load_trace!("waveform-cache-hit", "track={}", track.track_id);
                 self.timeline_waveforms.insert(
@@ -3771,12 +4738,17 @@ impl Studio {
                 );
             }
             if allowed && !self.timeline_waveforms.contains_key(&key) {
-                let companions = segment
-                    .audio_tracks
-                    .iter()
-                    .map(|track| track.track_id)
-                    .collect();
-                self.request_timeline_waveform(&source, track.track_id, companions);
+                let companions = if track.is_companion() {
+                    Vec::new()
+                } else {
+                    segment
+                        .audio_tracks
+                        .iter()
+                        .filter(|track| !track.is_companion())
+                        .map(|track| track.track_id)
+                        .collect()
+                };
+                self.request_waveform_key(key.clone(), decode_stream, companions);
             }
             if let Some(result) = self
                 .timeline_waveforms
@@ -3794,22 +4766,23 @@ impl Studio {
         preview
     }
 
-    fn request_timeline_waveform(
+    /// Requests a waveform for an explicit key and decode stream.
+    ///
+    /// Embedded streams decode `decode_stream` from the video and fill their
+    /// siblings in the same demux pass; a companion file decodes stream 0 of
+    /// its own source and fetches no siblings.
+    fn request_waveform_key(
         &mut self,
-        source: &SourceStamp,
-        track_id: u32,
+        key: TimelineWaveformKey,
+        decode_stream: u32,
         companions: Vec<u32>,
     ) {
-        let key = TimelineWaveformKey {
-            source: source.clone(),
-            track_id,
-        };
         if self.timeline_waveforms.contains_key(&key) {
             return;
         }
         let receiver = self
             .cache
-            .request_waveform_with_companions(source.clone(), track_id, companions)
+            .request_waveform_with_companions(key.source.clone(), decode_stream, companions)
             .into_cancellable_receiver();
         self.timeline_waveforms
             .insert(key, TimelineWaveformEntry::Pending(receiver));
@@ -3847,7 +4820,7 @@ impl Studio {
         let Some(project) = self.project.as_ref() else {
             return false;
         };
-        let mut requests: Vec<(TimelineWaveformKey, Vec<u32>)> = Vec::new();
+        let mut requests: Vec<(TimelineWaveformKey, u32, Vec<u32>)> = Vec::new();
         let mut apply: Vec<(usize, u32, Arc<Vec<Peak>>)> = Vec::new();
         let mut from_cache: Vec<(TimelineWaveformKey, Arc<Vec<Peak>>)> = Vec::new();
         let mut waiting = false;
@@ -3866,17 +4839,29 @@ impl Studio {
                 waiting = true;
                 continue;
             }
-            let companions = segment
+            let embedded_companions = segment
                 .audio_tracks
                 .iter()
+                .filter(|track| !track.is_companion())
                 .map(|track| track.track_id)
                 .collect::<Vec<_>>();
             for track in &segment.audio_tracks {
                 if preview.track_waveform(track.track_id).is_some() {
                     continue;
                 }
+                // A companion file decodes its own first stream; an embedded
+                // stream decodes from the video (and feeds its siblings).
+                let (track_source, decode_stream, companions) = if track.is_companion() {
+                    match preview.companion_sources.get(&track.track_id) {
+                        Some(companion_source) => (companion_source.clone(), 0, Vec::new()),
+                        // Missing file: nothing to decode, nothing to wait for.
+                        None => continue,
+                    }
+                } else {
+                    (source.clone(), track.track_id, embedded_companions.clone())
+                };
                 let key = TimelineWaveformKey {
-                    source: source.clone(),
+                    source: track_source.clone(),
                     track_id: track.track_id,
                 };
                 // Segments can share one source and track; each preview needs
@@ -3891,7 +4876,7 @@ impl Studio {
                         retryable: true, ..
                     }) if retry_due => {
                         if requested.insert(key.clone()) {
-                            requests.push((key, companions.clone()));
+                            requests.push((key, decode_stream, companions));
                         }
                     }
                     Some(TimelineWaveformEntry::Failed {
@@ -3900,7 +4885,7 @@ impl Studio {
                     Some(TimelineWaveformEntry::Failed {
                         retryable: false, ..
                     }) => {}
-                    None => match self.cache.cached_waveform(&source, track.track_id) {
+                    None => match self.cache.cached_waveform(&track_source, decode_stream) {
                         Ok(Some(waveform)) => {
                             let peaks = Arc::new(waveform.peaks);
                             apply.push((index, track.track_id, Arc::clone(&peaks)));
@@ -3908,7 +4893,7 @@ impl Studio {
                         }
                         _ => {
                             if requested.insert(key.clone()) {
-                                requests.push((key, companions.clone()));
+                                requests.push((key, decode_stream, companions));
                             }
                         }
                     },
@@ -3939,7 +4924,7 @@ impl Studio {
             return true;
         }
         let mut retried_failure = false;
-        for (key, companions) in requests {
+        for (key, decode_stream, companions) in requests {
             if matches!(
                 self.timeline_waveforms.get(&key),
                 Some(TimelineWaveformEntry::Failed {
@@ -3951,7 +4936,7 @@ impl Studio {
                 retried_failure = true;
             }
             if !self.timeline_waveforms.contains_key(&key) {
-                self.request_timeline_waveform(&key.source, key.track_id, companions);
+                self.request_waveform_key(key, decode_stream, companions);
             }
         }
         if retried_failure {
@@ -4106,6 +5091,7 @@ impl Studio {
                             segment
                                 .audio_tracks
                                 .iter()
+                                .filter(|track| !track.is_companion())
                                 .map(|track| track.track_id)
                                 .collect()
                         })
@@ -4115,21 +5101,38 @@ impl Studio {
         } else {
             Vec::new()
         };
-        let mut waveform_retries: Vec<(SourceStamp, u32, Vec<u32>)> = Vec::new();
+        let mut waveform_retries: Vec<(TimelineWaveformKey, u32, Vec<u32>)> = Vec::new();
         for (index, preview) in self.timeline_previews.iter_mut().enumerate() {
             if preview.thumbnail_retry_at.is_some_and(|retry| retry <= now) {
                 preview.thumbnail_retry_at = None;
                 load_trace!("thumbnails-retry", "index={index} allowed={allowed}");
                 if allowed {
                     request_missing_timeline_thumbnails(&self.cache, preview);
-                    if let (Some(source), Some(track)) =
-                        (preview.waveform_source.clone(), preview.waveform_track)
-                    {
-                        let companions = companions_by_segment
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_default();
-                        waveform_retries.push((source, track, companions));
+                    if let (Some(source), Some(track)) = (
+                        preview
+                            .waveform_track_source
+                            .clone()
+                            .or_else(|| preview.waveform_source.clone()),
+                        preview.waveform_track,
+                    ) {
+                        let is_companion = preview.companion_sources.contains_key(&track);
+                        let decode_stream = if is_companion { 0 } else { track };
+                        let companions = if is_companion {
+                            Vec::new()
+                        } else {
+                            companions_by_segment
+                                .get(index)
+                                .cloned()
+                                .unwrap_or_default()
+                        };
+                        waveform_retries.push((
+                            TimelineWaveformKey {
+                                source,
+                                track_id: track,
+                            },
+                            decode_stream,
+                            companions,
+                        ));
                     }
                 } else {
                     preview.thumbnail_retry_at = Some(now + Duration::from_millis(300));
@@ -4185,8 +5188,8 @@ impl Studio {
             }
         }
 
-        for (source, track_id, companions) in waveform_retries {
-            self.request_timeline_waveform(&source, track_id, companions);
+        for (key, decode_stream, companions) in waveform_retries {
+            self.request_waveform_key(key, decode_stream, companions);
         }
 
         let mut completed = Vec::new();
@@ -4272,6 +5275,12 @@ impl Studio {
         }
         match self.catalog.add_folder(&path) {
             Ok(folder) => {
+                // The catalog canonicalizes paths and returns the existing row
+                // for a folder that is already monitored under another
+                // spelling; never list it twice.
+                if self.folders.iter().any(|existing| existing.id == folder.id) {
+                    return;
+                }
                 self.folders.push(folder);
                 self.sync_hotkey_environment();
                 let _ = self.save_preferences();
@@ -4518,76 +5527,152 @@ impl Studio {
         let Some(clip) = self.clips.iter().find(|clip| clip.id == id) else {
             return;
         };
-        self.rename_text = clip
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&clip.title)
-            .to_owned();
+        self.rename_text = clip.title.clone();
+        self.rename_also_file = false;
         self.rename_target = Some(id.to_owned());
     }
 
     pub fn apply_rename(&mut self) {
-        let (Some(id), mut filename) = (
+        let (Some(id), mut name) = (
             self.rename_target.take(),
             self.rename_text.trim().to_owned(),
         ) else {
             return;
         };
-        if filename.is_empty() {
-            self.set_error("A recording filename cannot be empty.");
+        let also_file = self.rename_also_file;
+        self.rename_also_file = false;
+        if name.is_empty() {
+            self.set_error(if also_file {
+                "A recording filename cannot be empty."
+            } else {
+                "A recording name cannot be empty."
+            });
             return;
         }
-        if Path::new(&filename).extension().is_none()
-            && let Some(extension) = self
-                .clips
-                .iter()
-                .find(|clip| clip.id == id)
-                .and_then(|clip| clip.path.extension())
+        if !also_file {
+            match self.catalog.rename_recording_display(&id, &name) {
+                Ok(_) => {
+                    self.reload_page(false);
+                    self.set_success(format!("Renamed recording to {name}"));
+                }
+                Err(error) => self.set_error(error),
+            }
+            return;
+        }
+        let old_path = self
+            .clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .map(|clip| clip.path.clone());
+        if Path::new(&name).extension().is_none()
+            && let Some(extension) = old_path
+                .as_ref()
+                .and_then(|path| path.extension())
                 .and_then(|extension| extension.to_str())
         {
-            filename.push('.');
-            filename.push_str(extension);
+            name.push('.');
+            name.push_str(extension);
         }
-        match self.catalog.rename_recording(&id, &filename) {
-            Ok(_) => {
+        match self.catalog.rename_recording_paths(&id, &name) {
+            Ok(outcome) => {
+                if let Some((old, new)) = outcome.renamed.first() {
+                    self.rewrite_draft_paths(old, new);
+                }
                 self.thumbnails.remove(&id);
                 self.reload_page(false);
-                self.set_success(format!("Renamed recording to {filename}"));
+                self.set_success(format!("Renamed recording file to {name}"));
             }
             Err(error) => self.set_error(error),
         }
     }
 
-    pub fn delete_recording(&mut self, id: &str) {
+    /// Updates saved drafts (and a currently open edit) after a physical rename.
+    pub fn rewrite_draft_paths(&mut self, old: &Path, new: &Path) {
+        if let Err(error) = self.storage.rewrite_source_path(old, new) {
+            self.set_error(format!("Could not update saved edits: {error}"));
+        }
+        let mut changed = false;
+        if let Some(project) = self.project.as_mut() {
+            for segment in &mut project.segments {
+                if segment.path == old {
+                    segment.path = new.to_path_buf();
+                    changed = true;
+                }
+            }
+        }
+        if self.playback_path.as_deref() == Some(old) {
+            self.playback_path = Some(new.to_path_buf());
+        }
+        if changed {
+            self.refresh_timeline_previews();
+            self.save_editor_now();
+        }
+    }
+
+    pub fn begin_delete(&mut self, id: &str) {
+        self.confirm_delete = Some(id.to_owned());
+    }
+
+    pub fn delete_recording(&mut self, id: &str, include_companion: bool) {
         let Some(clip) = self.clips.iter().find(|clip| clip.id == id).cloned() else {
             return;
         };
-        match self
-            .catalog
-            .delete_recording(id, DeleteOptions::recycle_bin_confirmed())
-        {
+        match self.catalog.delete_recording(
+            id,
+            DeleteOptions::recycle_bin_confirmed_with_companion(include_companion),
+        ) {
             Ok(()) => {
-                self.clips.retain(|item| item.id != id);
-                self.thumbnails.remove(id);
-                if self.selected.as_deref() == Some(id) {
-                    self.selected = None;
-                }
-                if self.project_clip.as_deref() == Some(id) {
-                    self.project = None;
-                    self.project_clip = None;
-                    self.editor_recording = None;
-                    self.timeline_previews.clear();
-                    self.timeline_preview_keys.clear();
-                    self.timeline_waveforms.clear();
-                    self.stem_waveforms_wanted = false;
-                    self.stem_waveform_retry_at = None;
-                    self.tab = Tab::Library;
-                }
+                self.forget_clip(id);
                 self.set_success(format!("Deleted {}", clip.title));
             }
             Err(error) => self.set_error(format!("Could not delete the recording: {error}")),
         }
+    }
+
+    /// Hides a recording without touching its file. Favorites, corrections,
+    /// upload state and saved drafts are preserved for a later restore.
+    pub fn remove_from_library(&mut self, id: &str) {
+        let Some(clip) = self.clips.iter().find(|clip| clip.id == id).cloned() else {
+            return;
+        };
+        match self.catalog.remove_from_library(id) {
+            Ok(()) => {
+                self.forget_clip(id);
+                self.set_success(format!("Removed {} from the library", clip.title));
+            }
+            Err(error) => self.set_error(format!("Could not remove the recording: {error}")),
+        }
+    }
+
+    /// Drops every in-memory trace of a recording after it left the library or
+    /// the disk. The saved draft is intentionally kept.
+    fn forget_clip(&mut self, id: &str) {
+        self.clips.retain(|item| item.id != id);
+        self.thumbnails.remove(id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        if self.project_clip.as_deref() == Some(id) {
+            self.project = None;
+            self.project_clip = None;
+            self.editor_recording = None;
+            self.timeline_previews.clear();
+            self.timeline_preview_keys.clear();
+            self.timeline_waveforms.clear();
+            self.stem_waveforms_wanted = false;
+            self.stem_waveform_retry_at = None;
+            self.tab = Tab::Library;
+        }
+    }
+
+    /// Opens the details panel for one clip even when it was previously hidden.
+    pub fn open_details(&mut self, id: &str) {
+        self.tab = Tab::Library;
+        self.selected = Some(id.to_owned());
+    }
+
+    pub(crate) fn has_saved_project(&self, id: &str) -> bool {
+        self.storage.has_draft(id).unwrap_or(false)
     }
 
     fn select_latest(&mut self, confirm_share: bool) {
@@ -6778,9 +7863,11 @@ impl Studio {
             self.live_audio_dirty = true;
             return;
         }
-        let audition = self
-            .preview_solo
-            .filter(|(segment, _)| *segment == index)
+        let preview_solo = self.preview_solo.filter(|(segment, _)| *segment == index);
+        // A companion (separate microphone file) has no mpv track, so its
+        // Solo is passed through by track id instead of an mpv audition.
+        let segment_solo = preview_solo.map(|(_, track_id)| track_id);
+        let audition = preview_solo
             .and_then(|(_, ordinal)| {
                 tracks
                     .iter()
@@ -6792,7 +7879,14 @@ impl Studio {
             })
             .map(|track| track.id);
         let source_ms = (self.playback_source_position * 1_000.0).round().max(0.0) as u64;
-        let graph = crate::live_audio::mix_graph_at(project, index, tracks, audition, source_ms);
+        let graph = crate::live_audio::mix_graph_at_with_segment_solo(
+            project,
+            index,
+            tracks,
+            audition,
+            segment_solo,
+            source_ms,
+        );
         if graph != self.live_audio_graph {
             // mpv keeps the lavfi graph that was active when playback started;
             // setting the property during playback is acknowledged but the
@@ -7177,6 +8271,83 @@ impl Studio {
         self.import_audio_paths(files, at_ms, None);
     }
 
+    /// Manual "Associate microphone file…" / "Replace…" for the selected
+    /// segment's recording. Applies to every segment of that source path.
+    pub(crate) fn choose_companion_for_segment(&mut self, segment: usize) {
+        let Some(source_path) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.segments.get(segment))
+            .map(|segment| segment.path.clone())
+        else {
+            return;
+        };
+        let Some(picked) = rfd::FileDialog::new()
+            .add_filter("Microphone audio", AUDIO_EXTENSIONS)
+            .pick_file()
+        else {
+            return;
+        };
+        let ffprobe = self.media.ffprobe.clone();
+        let ffprobe = (!ffprobe.as_os_str().is_empty()).then_some(ffprobe.as_path());
+        let mut companion =
+            match noisetoggle_clip_studio::companion_audio::probe_companion(&picked, ffprobe) {
+                Ok(companion) => companion,
+                Err(error) => {
+                    self.set_error(format!("Could not read the microphone file: {error:#}"));
+                    return;
+                }
+            };
+        companion.origin = noisetoggle_clip_studio::companion_audio::CompanionOrigin::Manual;
+        if let Some(ffprobe) = ffprobe
+            && let Ok(offset) = noisetoggle_clip_studio::companion_audio::estimate_offset_ms(
+                &source_path,
+                &picked,
+                ffprobe,
+            )
+        {
+            companion.offset_ms = offset;
+        }
+        let result = match self.project.as_mut() {
+            Some(project) => project.set_companion_for_source(&source_path, Some(companion)),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_live_audio();
+                self.refresh_timeline_previews();
+                self.save_editor_now();
+                self.set_success("Microphone file associated");
+            }
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    /// Manual "Remove microphone file" for the selected segment's recording.
+    pub(crate) fn clear_companion_for_segment(&mut self, segment: usize) {
+        let Some(source_path) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.segments.get(segment))
+            .map(|segment| segment.path.clone())
+        else {
+            return;
+        };
+        let result = match self.project.as_mut() {
+            Some(project) => project.set_companion_for_source(&source_path, None),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_live_audio();
+                self.refresh_timeline_previews();
+                self.save_editor_now();
+                self.set_success("Microphone file removed");
+            }
+            Err(error) => self.set_error(error),
+        }
+    }
+
     /// Timeline position and optional lane for an Explorer audio drop.
     ///
     /// Over the timeline the clip lands at the pointer (snapping when enabled);
@@ -7384,24 +8555,46 @@ impl Studio {
             self.set_status("Reading recording…");
         }
         let worker = std::thread::spawn(move || {
-            let result = noisetoggle_clip_studio::library::probe_cancellable(
-                &ffprobe,
-                &path,
-                &worker_cancel,
-            )
-            .map_err(|error| format!("Could not read the recording: {error:#}"))
-            .map(|media| {
-                let mut segment = Segment::full(path, media.duration_ms);
-                segment.source_fps = media.fps;
-                segment.audio_tracks =
-                    noisetoggle_clip_studio::library::initial_audio_track_settings_from_sources(
-                        &media.audio_tracks,
-                    );
-                AppendedSource {
-                    segment,
-                    display_size: (media.display_width, media.display_height),
-                }
-            });
+            let result =
+                noisetoggle_clip_studio::library::probe_cancellable(
+                    &ffprobe,
+                    &path,
+                    &worker_cancel,
+                )
+                .map_err(|error| format!("Could not read the recording: {error:#}"))
+                .map(|media| {
+                    let mut segment = Segment::full(path, media.duration_ms);
+                    segment.source_fps = media.fps;
+                    segment.audio_tracks =
+                        noisetoggle_clip_studio::library::initial_audio_track_settings_from_sources(
+                            &media.audio_tracks,
+                        );
+                    // A dropped/picked file may have its recorder microphone file
+                    // beside it. Ambiguous matches add nothing; the Audio inspector
+                    // then offers a manual association.
+                    if let noisetoggle_clip_studio::companion_audio::CompanionMatch::Found(
+                        mut companion,
+                    ) = noisetoggle_clip_studio::companion_audio::find_companion_audio(
+                        &segment.path,
+                        media.duration_ms,
+                        Some(ffprobe.as_path()),
+                    ) {
+                        if let Ok(offset) =
+                            noisetoggle_clip_studio::companion_audio::estimate_offset_ms(
+                                &segment.path,
+                                &companion.path,
+                                ffprobe.as_path(),
+                            )
+                        {
+                            companion.offset_ms = offset;
+                        }
+                        noisetoggle_clip_studio::project::upsert_companion(&mut segment, companion);
+                    }
+                    AppendedSource {
+                        segment,
+                        display_size: (media.display_width, media.display_height),
+                    }
+                });
             let _ = sender.send(result);
         });
         self.append_result = Some(PendingAppend {
@@ -7765,6 +8958,10 @@ impl Studio {
         self.poll_updates(context);
         self.poll_export();
         self.poll_uploads();
+        // Live upload progress only needs redraws while transfers are active.
+        if self.upload_jobs.iter().any(UploadJob::is_active) {
+            context.request_repaint_after(Duration::from_millis(200));
+        }
         self.poll_player_start();
         self.flush_pending_exact_playhead(context);
         let player_started = Instant::now();
@@ -7848,6 +9045,9 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        if self.qa.is_some() {
+            self.run_qa_script(context);
+        }
         if !self.window_placement_applied {
             self.window_placement_applied = true;
             crate::window_chrome::apply_placement(&self.preferences.window);
@@ -8045,11 +9245,9 @@ impl eframe::App for Studio {
         if let Some(placement) = crate::window_chrome::current_placement() {
             self.preferences.window = placement;
         }
-        let saved = if self.project.is_some() {
-            self.save_project().is_ok()
-        } else {
-            true
-        };
+        // Every edit schedules a draft save, so flushing the pending one keeps
+        // all edits without re-creating a saved edit the user just removed.
+        let saved = self.flush_pending_draft().is_ok();
         let _ = self.save_preferences();
         self.stop_playback();
         self.cancel_append();
@@ -8124,6 +9322,27 @@ fn original_upload_source_id<'a>(
         Tab::Editor => editor_clip,
         Tab::Library => selected_clip,
         Tab::Uploads | Tab::Settings => selected_clip.or(editor_clip),
+    }
+}
+
+/// Filesystem-safe file stem for a managed temporary export.
+fn export_stem(title: &str) -> String {
+    let mut stem = title
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() || matches!(character, ' ' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect::<String>();
+    stem = stem.trim().trim_matches('_').trim().to_owned();
+    if stem.is_empty() {
+        "clip".to_owned()
+    } else {
+        stem
     }
 }
 
@@ -8257,6 +9476,48 @@ fn clip_from_recording(recording: Recording) -> Clip {
     }
 }
 
+/// Builds the clip the editor needs from a saved draft's own source metadata.
+/// Used only when the library row is gone: the draft still opens, and a
+/// missing file surfaces through the normal preview error path.
+fn clip_from_saved_project(recording_id: &str, project: &Project) -> Option<Clip> {
+    let segment = project.segments.first()?;
+    let duration_ms = if segment.source_duration_ms > 0 {
+        segment.source_duration_ms
+    } else {
+        segment.end_ms
+    };
+    let title = segment
+        .path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Saved edit".to_owned());
+    Some(Clip {
+        id: recording_id.to_owned(),
+        path: segment.path.clone(),
+        title,
+        game: "Unsorted".to_owned(),
+        recorded_at: String::new(),
+        duration_ms,
+        width: 0,
+        height: 0,
+        fps: segment.source_fps,
+        video_codec: String::new(),
+        audio_codecs: Vec::new(),
+        audio_tracks: segment.audio_tracks.len(),
+        initial_audio_tracks: segment.audio_tracks.clone(),
+        audio_metadata_stale: false,
+        size_bytes: 0,
+        modified_ns: 0,
+        bitrate: 0,
+        hdr: false,
+        source: String::new(),
+        error: None,
+        favorite: false,
+        upload_status: String::new(),
+        share_url: None,
+    })
+}
+
 fn timeline_preview_keys(project: &Project) -> Vec<TimelinePreviewKey> {
     project
         .segments
@@ -8276,6 +9537,21 @@ fn timeline_preview_keys(project: &Project) -> Vec<TimelinePreviewKey> {
                 .iter()
                 .map(|track| track.track_id)
                 .collect(),
+            companions: segment
+                .audio_tracks
+                .iter()
+                .filter_map(|track| {
+                    track.companion.as_ref().map(|companion| {
+                        (
+                            track.track_id,
+                            companion.path.clone(),
+                            companion.file_size,
+                            companion.modified_ns,
+                            companion.offset_ms,
+                        )
+                    })
+                })
+                .collect(),
         })
         .collect()
 }
@@ -8285,7 +9561,10 @@ fn timeline_preview_keys(project: &Project) -> Vec<TimelinePreviewKey> {
 /// project switch or a file replacement is ignored, and one extraction feeds
 /// every trim of that source.
 fn preview_accepts_waveform(preview: &TimelineSegmentPreview, key: &TimelineWaveformKey) -> bool {
+    // The video's own streams, or a companion file that is genuinely this
+    // preview's (matched by track id so two recordings cannot cross-apply).
     preview.waveform_source.as_ref() == Some(&key.source)
+        || preview.companion_sources.get(&key.track_id) == Some(&key.source)
 }
 
 /// Number of completed waveforms kept in memory for recording switches.
@@ -8324,7 +9603,11 @@ fn summary_settled(
     preview: &TimelineSegmentPreview,
     waveforms: &HashMap<TimelineWaveformKey, TimelineWaveformEntry>,
 ) -> bool {
-    let (Some(source), Some(track_id)) = (&preview.waveform_source, preview.waveform_track) else {
+    let source = preview
+        .waveform_track_source
+        .as_ref()
+        .or(preview.waveform_source.as_ref());
+    let (Some(source), Some(track_id)) = (source, preview.waveform_track) else {
         return true;
     };
     matches!(
@@ -8375,12 +9658,35 @@ fn apply_timeline_waveform_result(
     let summary = preview.waveform_track == Some(track_id);
     match result {
         Ok(peaks) => {
-            let peaks = waveform_window(
-                peaks,
-                preview.waveform_start_ms,
-                preview.waveform_end_ms,
-                preview.waveform_source_duration_ms,
-            );
+            // A companion file has its own timebase: shift the visible source
+            // window by the recorder offset and slice within its duration.
+            let (start_ms, end_ms, duration_ms) = if let Some((offset_ms, companion_duration)) =
+                preview.companion_windows.get(&track_id).copied()
+            {
+                let start = (i64::try_from(preview.waveform_start_ms).unwrap_or(i64::MAX)
+                    - offset_ms)
+                    .max(0) as u64;
+                let end = (i64::try_from(preview.waveform_end_ms).unwrap_or(i64::MAX) - offset_ms)
+                    .max(0) as u64;
+                let duration = if companion_duration > 0 {
+                    companion_duration
+                } else {
+                    preview.waveform_source_duration_ms
+                };
+                (start, end, duration)
+            } else {
+                (
+                    preview.waveform_start_ms,
+                    preview.waveform_end_ms,
+                    preview.waveform_source_duration_ms,
+                )
+            };
+            if end_ms <= start_ms {
+                // The clip lies entirely in the companion's leading/trailing
+                // silence; a flat row is the honest picture.
+                return;
+            }
+            let peaks = waveform_window(peaks, start_ms, end_ms, duration_ms);
             if peaks.is_empty() {
                 if summary {
                     preview.waveform_error = Some("Waveform preview unavailable".to_owned());

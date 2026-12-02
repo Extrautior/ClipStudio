@@ -36,6 +36,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::companion_audio::{CompanionAudio, CompanionMatch, CompanionOrigin};
 use crate::media_process::media_command;
 use crate::project::AudioTrackSettings;
 #[cfg(windows)]
@@ -935,6 +936,52 @@ pub struct Recording {
     pub upload_status: UploadStatus,
     pub share_url: Option<String>,
     pub indexed_at_ms: i64,
+    /// Explicitly removed from the library by the user. The row (and its
+    /// favorites, corrections and upload state) is kept so a restore is cheap,
+    /// and rescans never re-add it on their own.
+    #[serde(default)]
+    pub excluded: bool,
+    /// Imported directly by the user rather than discovered only through a
+    /// monitored folder. Such a recording stays visible when the folder that
+    /// happened to contain it is removed.
+    #[serde(default)]
+    pub manual: bool,
+    /// Positively identified external audio belonging to this video.
+    #[serde(default)]
+    pub companion_audio: Option<CompanionAudio>,
+}
+
+/// A recording source re-checked against the filesystem. Stored `status` is
+/// refreshed by [`Catalog::resolve_source`] instead of being trusted.
+#[derive(Clone, Debug)]
+pub struct ResolvedSource {
+    pub id: String,
+    /// Canonical path when the file exists; the stored path otherwise.
+    pub path: PathBuf,
+    /// Path exactly as stored in the catalog.
+    pub stored_path: PathBuf,
+    pub exists: bool,
+    pub status: IndexStatus,
+    /// False when a different file now occupies the stored path.
+    pub identity_matches: bool,
+    pub companion_audio: Option<CompanionAudio>,
+    identity: Option<FileIdentity>,
+}
+
+/// Result of a physical rename, including every file whose path changed so the
+/// caller can rewrite saved drafts.
+#[derive(Clone, Debug)]
+pub struct RenameOutcome {
+    pub recording: Recording,
+    /// `(old, new)` pairs in the order they were applied.
+    pub renamed: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Recording {
+    /// True when this recording is a visible member of the library.
+    pub fn is_visible(&self) -> bool {
+        !self.excluded && (self.folder_id.is_some() || self.manual)
+    }
 }
 
 impl Recording {
@@ -1114,13 +1161,21 @@ pub enum DeleteMode {
 pub struct DeleteOptions {
     pub confirmed: bool,
     pub mode: DeleteMode,
+    /// Positively identified companion audio (for example a separate
+    /// microphone file) is deleted too only when the caller opts in.
+    pub delete_companion_audio: bool,
 }
 
 impl DeleteOptions {
     pub fn recycle_bin_confirmed() -> Self {
+        Self::recycle_bin_confirmed_with_companion(false)
+    }
+
+    pub fn recycle_bin_confirmed_with_companion(delete_companion_audio: bool) -> Self {
         Self {
             confirmed: true,
             mode: DeleteMode::RecycleBin,
+            delete_companion_audio,
         }
     }
 }
@@ -1200,7 +1255,10 @@ impl Database {
                  favorite INTEGER NOT NULL DEFAULT 0,
                  upload_status TEXT NOT NULL DEFAULT 'not_uploaded',
                  share_url TEXT,
-                 indexed_at_ms INTEGER NOT NULL
+                 indexed_at_ms INTEGER NOT NULL,
+                 excluded INTEGER NOT NULL DEFAULT 0,
+                 manual INTEGER NOT NULL DEFAULT 0,
+                 companion_audio_json TEXT
              );
              CREATE TABLE IF NOT EXISTS recording_corrections (
                  recording_id TEXT PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
@@ -1216,11 +1274,18 @@ impl Database {
                  ON recordings(detected_recorded_at_ms DESC);
              CREATE INDEX IF NOT EXISTS recordings_status_idx ON recordings(status);
              CREATE INDEX IF NOT EXISTS recordings_folder_idx ON recordings(folder_id);
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )?;
         ensure_recording_column(&connection, "file_identity", "TEXT")?;
+        // Backward-compatible additions. Existing databases keep every row and
+        // its user state; recordings whose folder no longer exists simply stop
+        // being visible through the membership/visibility predicates below.
+        ensure_recording_column(&connection, "excluded", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_recording_column(&connection, "manual", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_recording_column(&connection, "companion_audio_json", "TEXT")?;
         connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS recordings_identity_idx ON recordings(file_identity);",
+            "CREATE INDEX IF NOT EXISTS recordings_identity_idx ON recordings(file_identity);
+             CREATE INDEX IF NOT EXISTS recordings_excluded_idx ON recordings(excluded);",
         )?;
         Ok(())
     }
@@ -1295,10 +1360,55 @@ impl Database {
             )
             .optional()?;
         if folder.is_some() {
-            transaction.execute(
-                "UPDATE recordings SET status = 'missing', error = NULL WHERE folder_id = ?1",
-                [id],
-            )?;
+            // A recording that still belongs to another monitored folder keeps
+            // its membership (and stays visible). One belonging only to the
+            // removed folder is detached without touching its file; the
+            // visibility predicates hide it until the folder is added again.
+            let others = {
+                let mut statement = transaction.prepare(
+                    "SELECT id, path FROM library_folders WHERE enabled = 1 AND id != ?1",
+                )?;
+
+                statement
+                    .query_map([id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            PathBuf::from(row.get::<_, String>(1)?),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let affected = {
+                let mut statement =
+                    transaction.prepare("SELECT id, path FROM recordings WHERE folder_id = ?1")?;
+
+                statement
+                    .query_map([id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            PathBuf::from(row.get::<_, String>(1)?),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (recording_id, path) in affected {
+                let replacement = others
+                    .iter()
+                    .filter(|(_, root)| path_starts_with_ci(&path, root))
+                    .max_by_key(|(_, root)| root.components().count())
+                    .map(|(folder_id, _)| *folder_id);
+                match replacement {
+                    Some(folder_id) => transaction.execute(
+                        "UPDATE recordings SET folder_id = ?2 WHERE id = ?1",
+                        params![recording_id, folder_id],
+                    )?,
+                    None => transaction.execute(
+                        "UPDATE recordings SET folder_id = NULL, status = 'missing', error = NULL
+                         WHERE id = ?1",
+                        params![recording_id],
+                    )?,
+                };
+            }
             transaction.execute("DELETE FROM library_folders WHERE id = ?1", [id])?;
         }
         transaction.commit()?;
@@ -1364,15 +1474,17 @@ impl Database {
         bitrate: u64,
         stamp: &FileStamp,
         source: RecordingSource,
+        manual: bool,
+        companion: Option<&CompanionAudio>,
     ) -> Result<(String, bool)> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let key = path_key(path);
         let file_size = i64::try_from(stamp.len).unwrap_or(i64::MAX);
         let identity_db = stamp.identity.map(FileIdentity::to_db);
-        let existing = transaction
+        let row = transaction
             .query_row(
-                "SELECT id, file_identity, file_size, modified_ns
+                "SELECT id, file_identity, file_size, modified_ns, companion_audio_json
                  FROM recordings WHERE path = ?1",
                 [&key],
                 |row| {
@@ -1381,11 +1493,19 @@ impl Database {
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let existing = if let Some((id, stored_identity, stored_size, stored_modified)) = existing {
+        let (existing, stored_companion) = if let Some((
+            id,
+            stored_identity,
+            stored_size,
+            stored_modified,
+            companion_json,
+        )) = row
+        {
             let stored_identity = stored_identity.as_deref().and_then(FileIdentity::from_db);
             let compatible = match (stored_identity, stamp.identity) {
                 (Some(stored), Some(current)) => stored == current,
@@ -1394,31 +1514,35 @@ impl Database {
                 (Some(_), None) => false,
             };
             if compatible {
-                Some(id)
+                (Some(id), companion_json)
             } else {
                 // A different file now occupies the same pathname. Drop the stale row so its
                 // favorites, corrections and upload status cannot be adopted by the replacement.
                 transaction.execute("DELETE FROM recordings WHERE id = ?1", [&id])?;
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
         let adopted = if existing.is_none() {
             if let Some(identity) = identity_db.as_deref() {
                 let mut statement = transaction.prepare(
-                    "SELECT id, path FROM recordings
+                    "SELECT id, path, companion_audio_json FROM recordings
                      WHERE file_identity = ?1 AND path != ?2
                      ORDER BY indexed_at_ms DESC",
                 )?;
                 let rows = statement.query_map(params![identity, &key], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })?;
                 let mut found = None;
                 for row in rows {
-                    let (id, prior_path) = row?;
+                    let (id, prior_path, companion_json) = row?;
                     if !Path::new(&prior_path).exists() {
-                        found = Some(id);
+                        found = Some((id, companion_json));
                         break;
                     }
                 }
@@ -1429,11 +1553,27 @@ impl Database {
         } else {
             None
         };
-
         let inserted = existing.is_none() && adopted.is_none();
-        let id = existing
-            .or(adopted)
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (id, adopted_companion) = match (existing, adopted) {
+            (Some(id), _) => (id, None),
+            (None, Some((id, companion_json))) => (id, companion_json),
+            (None, None) => (Uuid::new_v4().to_string(), None),
+        };
+        // A user-chosen companion association survives automatic rescans while
+        // its file still exists; a vanished manual file falls back to detection.
+        let stored_companion = stored_companion.or(adopted_companion);
+        let companion_json = match stored_companion
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<CompanionAudio>(json).ok())
+            .filter(|stored| stored.origin == CompanionOrigin::Manual)
+            .filter(|stored| stored.path.exists())
+        {
+            Some(stored) => serde_json::to_string(&stored)?,
+            None => companion
+                .map(serde_json::to_string)
+                .transpose()?
+                .unwrap_or_default(),
+        };
         let audio_tracks = serde_json::to_string(&info.audio_tracks)?;
         let color = serde_json::to_string(&info.color)?;
         let audio_codec = audio_codec_summary(&info.audio_tracks);
@@ -1443,9 +1583,9 @@ impl Database {
                  id, path, folder_id, filename, detected_game, detected_recorded_at_ms,
                  duration_ms, width, height, fps, video_codec, audio_codec,
                  audio_tracks_json, bitrate, file_size, modified_ns, file_identity, hdr,
-                 color_json, source, status, error, indexed_at_ms
+                 color_json, source, status, error, indexed_at_ms, manual, companion_audio_json
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                       ?15, ?16, ?17, ?18, ?19, ?20, 'indexed', NULL, ?21)
+                       ?15, ?16, ?17, ?18, ?19, ?20, 'indexed', NULL, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                  path = excluded.path,
                  folder_id = excluded.folder_id,
@@ -1468,7 +1608,9 @@ impl Database {
                  source = excluded.source,
                  status = 'indexed',
                  error = NULL,
-                 indexed_at_ms = excluded.indexed_at_ms",
+                 indexed_at_ms = excluded.indexed_at_ms,
+                 manual = CASE WHEN excluded.manual = 1 THEN 1 ELSE manual END,
+                 companion_audio_json = excluded.companion_audio_json",
             params![
                 id,
                 key,
@@ -1491,6 +1633,8 @@ impl Database {
                 color,
                 source.as_db(),
                 now,
+                i64::from(manual),
+                companion_json,
             ],
         )?;
         transaction.commit()?;
@@ -1656,22 +1800,146 @@ impl Database {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT id, path, file_identity, status FROM recordings WHERE id = ?1",
+                "SELECT id, path, file_identity, status, companion_audio_json
+                 FROM recordings WHERE id = ?1",
                 [id],
                 |row| {
                     Ok(RecordingGuard {
-                        id: row.get(0)?,
+                        _id: row.get(0)?,
                         path: PathBuf::from(row.get::<_, String>(1)?),
                         identity: row
                             .get::<_, Option<String>>(2)?
                             .as_deref()
                             .and_then(FileIdentity::from_db),
                         status: IndexStatus::from_db(&row.get::<_, String>(3)?),
+                        companion_audio: row
+                            .get::<_, Option<String>>(4)?
+                            .and_then(|json| serde_json::from_str::<CompanionAudio>(&json).ok())
+                            .filter(|companion| !companion.path.as_os_str().is_empty()),
                     })
                 },
             )
             .optional()
             .context("Read recording file identity")
+    }
+
+    /// Refreshes a stale status after the filesystem has been re-checked.
+    fn set_status_by_id(&self, id: &str, status: IndexStatus) -> Result<()> {
+        let connection = self.connection()?;
+        connection.execute(
+            "UPDATE recordings SET status = ?2, error = NULL WHERE id = ?1",
+            params![id, status.as_db()],
+        )?;
+        Ok(())
+    }
+
+    fn set_excluded(&self, id: &str, excluded: bool) -> Result<()> {
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE recordings SET excluded = ?2 WHERE id = ?1",
+            params![id, i64::from(excluded)],
+        )?;
+        ensure!(changed == 1, "Recording was not found");
+        Ok(())
+    }
+
+    /// Clears the exclusion and, when the row has no enabled folder
+    /// membership, marks it manual so it becomes visible again.
+    fn restore_excluded(&self, id: &str) -> Result<()> {
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE recordings SET excluded = 0,
+                 manual = CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM library_folders f
+                     WHERE f.id = recordings.folder_id AND f.enabled = 1)
+                 THEN 1 ELSE manual END
+             WHERE id = ?1",
+            [id],
+        )?;
+        ensure!(changed == 1, "Recording was not found");
+        Ok(())
+    }
+
+    fn set_companion_audio_json(&self, id: &str, companion: Option<&CompanionAudio>) -> Result<()> {
+        let json = companion
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_default();
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE recordings SET companion_audio_json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        ensure!(changed == 1, "Recording was not found");
+        Ok(())
+    }
+
+    fn set_title_correction(&self, id: &str, title: Option<&str>) -> Result<()> {
+        let connection = self.connection()?;
+        ensure!(
+            connection
+                .query_row("SELECT 1 FROM recordings WHERE id = ?1", [id], |_| Ok(()))
+                .optional()?
+                .is_some(),
+            "Recording was not found"
+        );
+        match clean_optional(title) {
+            Some(title) => connection.execute(
+                "INSERT INTO recording_corrections(recording_id, game, title, recorded_at_ms)
+                 VALUES (?1, NULL, ?2, NULL)
+                 ON CONFLICT(recording_id) DO UPDATE SET title = excluded.title",
+                params![id, title],
+            )?,
+            None => connection.execute(
+                "UPDATE recording_corrections SET title = NULL WHERE recording_id = ?1",
+                [id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Updates path/filename and the companion association by row id, so a
+    /// path whose stored spelling differs from the canonical one still moves.
+    fn rename_record_by_id(
+        &self,
+        id: &str,
+        new_path: &Path,
+        companion: Option<&CompanionAudio>,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_key = path_key(new_path);
+        transaction.execute(
+            "DELETE FROM recordings WHERE path = ?1 AND id != ?2",
+            params![new_key, id],
+        )?;
+        let filename = new_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let companion_json = companion
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_default();
+        let changed = transaction.execute(
+            "UPDATE recordings SET path = ?2, filename = ?3, companion_audio_json = ?4,
+                 status = 'indexed', error = NULL WHERE id = ?1",
+            params![id, new_key, filename, companion_json],
+        )?;
+        ensure!(changed == 1, "Recording was not found");
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn excluded_recordings(&self) -> Result<Vec<Recording>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(&format!(
+            "{RECORDING_SELECT} WHERE r.excluded = 1
+             ORDER BY r.detected_recorded_at_ms DESC, r.filename COLLATE NOCASE"
+        ))?;
+        let rows = statement.query_map([], recording_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("Read removed recordings")
     }
 
     fn rename_directory(&self, old: &Path, new: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -1744,7 +2012,7 @@ impl Database {
     }
 
     fn page(&self, query: &LibraryQuery) -> Result<Page<Recording>> {
-        let mut clauses = Vec::new();
+        let mut clauses = vec![VISIBLE_RECORDING_SQL.to_owned()];
         let mut values = Vec::<SqlValue>::new();
         if let Some(search) = &query.search {
             let escaped = escape_like(search.trim());
@@ -1835,13 +2103,15 @@ impl Database {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT COUNT(*),
-                        COUNT(*) FILTER (WHERE status = 'indexed'),
-                        COUNT(*) FILTER (WHERE status = 'indexing'),
-                        COUNT(*) FILTER (WHERE status = 'missing'),
-                        COUNT(*) FILTER (WHERE status = 'error'),
-                        COUNT(*) FILTER (WHERE favorite = 1)
-                 FROM recordings",
+                &format!(
+                    "SELECT COUNT(*),
+                            COUNT(*) FILTER (WHERE r.status = 'indexed'),
+                            COUNT(*) FILTER (WHERE r.status = 'indexing'),
+                            COUNT(*) FILTER (WHERE r.status = 'missing'),
+                            COUNT(*) FILTER (WHERE r.status = 'error'),
+                            COUNT(*) FILTER (WHERE r.favorite = 1)
+                     FROM recordings r WHERE {VISIBLE_RECORDING_SQL}"
+                ),
                 [],
                 |row| {
                     Ok((
@@ -1860,7 +2130,10 @@ impl Database {
     fn shared_count(&self) -> Result<usize> {
         let connection = self.connection()?;
         let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM recordings WHERE share_url IS NOT NULL AND share_url != ''",
+            &format!(
+                "SELECT COUNT(*) FROM recordings r
+                 WHERE r.share_url IS NOT NULL AND r.share_url != '' AND {VISIBLE_RECORDING_SQL}"
+            ),
             [],
             |row| row.get(0),
         )?;
@@ -1958,9 +2231,19 @@ const RECORDING_SELECT: &str = "SELECT
     c.game, c.title, r.detected_recorded_at_ms, c.recorded_at_ms,
     r.duration_ms, r.width, r.height, r.fps, r.video_codec, r.audio_codec,
     r.audio_tracks_json, r.bitrate, r.file_size, r.modified_ns, r.hdr, r.color_json,
-    r.source, r.status, r.error, r.favorite, r.upload_status, r.share_url, r.indexed_at_ms
+    r.source, r.status, r.error, r.favorite, r.upload_status, r.share_url, r.indexed_at_ms,
+    r.excluded, r.manual, r.companion_audio_json
     FROM recordings r
     LEFT JOIN recording_corrections c ON c.recording_id = r.id";
+
+/// SQL predicate for rows the Library surfaces. A row is visible when it is not
+/// explicitly excluded and either belongs to a currently enabled folder or was
+/// imported directly by the user. Legacy rows orphaned by an earlier
+/// `remove_folder` (folder_id NULL, status 'missing') therefore stay hidden.
+const VISIBLE_RECORDING_SQL: &str = "r.excluded = 0 AND (\
+    (r.folder_id IS NOT NULL AND EXISTS (\
+        SELECT 1 FROM library_folders f WHERE f.id = r.folder_id AND f.enabled = 1))\
+    OR r.manual = 1)";
 
 fn ensure_recording_column(connection: &Connection, name: &str, definition: &str) -> Result<()> {
     let mut statement = connection.prepare("PRAGMA table_info(recordings)")?;
@@ -1998,6 +2281,10 @@ fn recording_from_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
     let source = RecordingSource::from_db(&row.get::<_, String>(21)?);
     let status = IndexStatus::from_db(&row.get::<_, String>(22)?);
     let upload_status = UploadStatus::from_db(&row.get::<_, String>(25)?);
+    let companion_audio = row
+        .get::<_, Option<String>>(30)?
+        .and_then(|json| serde_json::from_str::<CompanionAudio>(&json).ok())
+        .filter(|companion| !companion.path.as_os_str().is_empty());
     let default_title = Path::new(&filename)
         .file_stem()
         .map(|value| value.to_string_lossy().into_owned())
@@ -2035,6 +2322,9 @@ fn recording_from_row(row: &Row<'_>) -> rusqlite::Result<Recording> {
         upload_status,
         share_url: row.get(26)?,
         indexed_at_ms: row.get(27)?,
+        excluded: row.get::<_, i64>(28)? != 0,
+        manual: row.get::<_, i64>(29)? != 0,
+        companion_audio,
     })
 }
 
@@ -2089,6 +2379,27 @@ fn path_key(path: &Path) -> String {
     simple_windows_path(path).to_string_lossy().into_owned()
 }
 
+/// Case-insensitive, separator-insensitive descendant check used for Windows
+/// folder membership.
+fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
+    fn clean(path: &Path) -> String {
+        simple_windows_path(path)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    let path = clean(path);
+    let root = clean(root);
+    path == root || path.starts_with(&format!("{root}\\"))
+}
+
+/// True when a stored path tries to escape its own directory lexically.
+fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
 fn is_video_file(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
@@ -2097,6 +2408,67 @@ fn is_video_file(path: &Path) -> bool {
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         })
+}
+
+/// Positive companion-audio detection for one video. The detector lives in
+/// `companion_audio.rs`; the library only stores and re-evaluates its result.
+fn companion_audio_for(video: &Path, duration_ms: u64, ffprobe: &Path) -> Option<CompanionAudio> {
+    match crate::companion_audio::find_companion_audio(video, duration_ms, Some(ffprobe)) {
+        CompanionMatch::Found(companion) => Some(companion),
+        CompanionMatch::None | CompanionMatch::Ambiguous(_) => None,
+    }
+}
+
+/// Candidate videos that may own a companion audio file.
+fn companion_videos_for(audio: &Path) -> Vec<PathBuf> {
+    crate::companion_audio::videos_for_companion(audio)
+}
+
+/// True when the file at the companion path still has the stamp stored with the
+/// association, so a replacement is never deleted by mistake. A zero stamp
+/// (association created without metadata) is treated as unknown and accepted.
+fn companion_content_matches(companion: &CompanionAudio) -> bool {
+    if companion.file_size == 0 && companion.modified_ns == 0 {
+        return true;
+    }
+    file_stamp(&companion.path).is_ok_and(|stamp| {
+        stamp.len == companion.file_size && stamp.modified_ns == companion.modified_ns
+    })
+}
+
+/// Cheap check used by an explicit refresh: is there an audio file beside this
+/// video whose name could derive from it?
+fn directory_has_companion_candidate(video: &Path) -> bool {
+    let Some(directory) = video.parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    let stem = video
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        crate::companion_audio::is_companion_audio_candidate(&path)
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|audio| audio.to_ascii_lowercase().starts_with(&stem))
+    })
+}
+
+/// Destination for a companion audio file when its basename derives from the
+/// video's basename. A companion with an unrelated name is never renamed.
+fn companion_rename_target(
+    old_video: &Path,
+    new_video: &Path,
+    companion: &CompanionAudio,
+) -> Option<(PathBuf, PathBuf)> {
+    let target = crate::companion_audio::derived_rename(&companion.path, old_video, new_video)?;
+    Some((companion.path.clone(), target))
 }
 
 fn normalize_folder(path: &Path) -> Result<PathBuf> {
@@ -2351,10 +2723,11 @@ struct IndexedStamp {
 
 #[derive(Clone, Debug)]
 struct RecordingGuard {
-    id: String,
+    _id: String,
     path: PathBuf,
     identity: Option<FileIdentity>,
     status: IndexStatus,
+    companion_audio: Option<CompanionAudio>,
 }
 
 fn wait_for_stable_file(
@@ -2598,7 +2971,11 @@ struct StatusCounts {
 enum WorkerCommand {
     RescanAll,
     RescanFolder(i64),
-    RescanPath(PathBuf),
+    RescanPath {
+        path: PathBuf,
+        manual: bool,
+        force_probe: bool,
+    },
     ReprobeAudioMetadata(Vec<PathBuf>),
     WatchFolder(PathBuf),
     UnwatchFolder(PathBuf),
@@ -2713,9 +3090,13 @@ impl Worker {
                         self.set_active(false);
                     }
                 }
-                Ok(WorkerCommand::RescanPath(path)) => {
+                Ok(WorkerCommand::RescanPath {
+                    path,
+                    manual,
+                    force_probe,
+                }) => {
                     self.request_received();
-                    self.index_or_miss(&path);
+                    self.index_or_miss(&path, manual, force_probe);
                 }
                 Ok(WorkerCommand::ReprobeAudioMetadata(paths)) => {
                     self.request_received();
@@ -2868,7 +3249,25 @@ impl Worker {
     }
 
     fn scan_folder_counts(&mut self, folder: &LibraryFolder) -> (usize, usize, usize) {
+        if !folder.path.is_dir() {
+            // The root is temporarily unavailable (unplugged or disconnected
+            // drive). Never remove rows: only mark the entries unavailable so a
+            // later scan can restore them.
+            let empty = HashSet::new();
+            let missing = self
+                .database
+                .mark_missing_under_folder(folder.id, &empty)
+                .unwrap_or_default();
+            for (id, path) in &missing {
+                let _ = self.events.try_send(CatalogEvent::RecordingMissing {
+                    id: id.clone(),
+                    path: path.clone(),
+                });
+            }
+            return (0, missing.len(), 0);
+        }
         let mut seen = HashSet::new();
+        let mut companion_files = Vec::new();
         let mut indexed = 0;
         let mut errors = 0;
         let mut complete = true;
@@ -2890,7 +3289,14 @@ impl Worker {
                     continue;
                 }
             };
-            if !entry.file_type().is_file() || !is_video_file(entry.path()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if crate::companion_audio::is_companion_audio_candidate(entry.path()) {
+                companion_files.push(entry.path().to_path_buf());
+                continue;
+            }
+            if !is_video_file(entry.path()) {
                 continue;
             }
             let canonical = match library_canonical_path(entry.path()) {
@@ -2919,6 +3325,9 @@ impl Worker {
                 }
             }
         }
+        if complete && !self.cancel.load(Ordering::SeqCst) && !self.scan.is_cancelled() {
+            self.refresh_unchanged_companions(&companion_files);
+        }
         let mut missing = 0;
         if complete
             && !self.cancel.load(Ordering::SeqCst)
@@ -2935,7 +3344,7 @@ impl Worker {
         (indexed, missing, errors)
     }
 
-    fn index_or_miss(&mut self, path: &Path) {
+    fn index_or_miss(&mut self, path: &Path, manual: bool, force_probe: bool) {
         let _scan = self.scan.begin();
         self.set_active(true);
         let folders = match self.database.folders() {
@@ -2946,7 +3355,8 @@ impl Worker {
                 return;
             }
         };
-        if !lexical_path_within_folders(path, &folders) {
+        let within_folders = lexical_path_within_folders(path, &folders);
+        if !within_folders && !(manual && path.is_absolute() && !has_parent_component(path)) {
             self.report_error(
                 Some(path.to_path_buf()),
                 "Watcher path is outside configured recording folders".to_owned(),
@@ -2967,20 +3377,35 @@ impl Worker {
             self.set_active(false);
             return;
         }
-        let canonical = match canonical_path_within_folders(path, &folders, true) {
-            Ok(path) => path,
-            Err(error) => {
-                self.report_error(Some(path.to_path_buf()), format!("{error:#}"));
-                self.set_active(false);
-                return;
+        let canonical = if within_folders {
+            match canonical_path_within_folders(path, &folders, true) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.report_error(Some(path.to_path_buf()), format!("{error:#}"));
+                    self.set_active(false);
+                    return;
+                }
+            }
+        } else {
+            match library_canonical_path(path) {
+                Ok(path) if path.is_file() => path,
+                Ok(_) => {
+                    self.set_active(false);
+                    return;
+                }
+                Err(error) => {
+                    self.report_error(Some(path.to_path_buf()), format!("{error:#}"));
+                    self.set_active(false);
+                    return;
+                }
             }
         };
         let folder_id = canonical_path_folder(&canonical, &folders);
-        if folder_id.is_none() {
+        if folder_id.is_none() && !manual {
             self.set_active(false);
             return;
         }
-        match self.index_path(&canonical, folder_id) {
+        match self.index_path_manual_mode(&canonical, folder_id, manual, force_probe) {
             Ok(_) => {}
             Err(error) => {
                 let _ = self
@@ -3011,7 +3436,7 @@ impl Worker {
                 }
             };
             let folder_id = canonical_path_folder(&canonical, &folders);
-            if let Err(error) = self.index_path_mode(&canonical, folder_id, true) {
+            if let Err(error) = self.index_path_mode(&canonical, folder_id, true, false) {
                 self.report_error(Some(canonical), format!("{error:#}"));
             }
         }
@@ -3024,7 +3449,26 @@ impl Worker {
     }
 
     fn index_path(&mut self, path: &Path, folder_id: Option<i64>) -> Result<Option<bool>> {
-        self.index_path_mode(path, folder_id, false)
+        self.index_path_manual(path, folder_id, false)
+    }
+
+    fn index_path_manual(
+        &mut self,
+        path: &Path,
+        folder_id: Option<i64>,
+        manual: bool,
+    ) -> Result<Option<bool>> {
+        self.index_path_mode(path, folder_id, false, manual)
+    }
+
+    fn index_path_manual_mode(
+        &mut self,
+        path: &Path,
+        folder_id: Option<i64>,
+        manual: bool,
+        force_probe: bool,
+    ) -> Result<Option<bool>> {
+        self.index_path_mode(path, folder_id, force_probe, manual)
     }
 
     fn index_path_mode(
@@ -3032,6 +3476,7 @@ impl Worker {
         path: &Path,
         folder_id: Option<i64>,
         force_probe: bool,
+        manual: bool,
     ) -> Result<Option<bool>> {
         let _individual_scan = self
             .scan
@@ -3119,6 +3564,7 @@ impl Worker {
             .saturating_mul(8_000)
             .checked_div(info.duration_ms)
             .unwrap_or(0);
+        let companion = companion_audio_for(path, info.duration_ms, &self.options.ffprobe);
         let id = self.database.upsert_recording(
             path,
             folder_id,
@@ -3130,6 +3576,8 @@ impl Worker {
             bitrate,
             &stamp,
             RecordingSource::detect(path),
+            manual,
+            companion.as_ref(),
         )?;
         let path_owned = path.to_path_buf();
         let event = if id.1 {
@@ -3199,6 +3647,10 @@ impl Worker {
             if path.is_dir() {
                 continue;
             }
+            if crate::companion_audio::is_companion_audio_candidate(&path) {
+                self.reevaluate_companions(&path);
+                continue;
+            }
             if path.exists() {
                 if is_video_file(&path) {
                     let folder_id = self.folder_for_path(&path);
@@ -3232,6 +3684,13 @@ impl Worker {
     }
 
     fn apply_rename(&mut self, old: &Path, new: &Path) -> Result<()> {
+        if crate::companion_audio::is_companion_audio_candidate(old)
+            || crate::companion_audio::is_companion_audio_candidate(new)
+        {
+            self.reevaluate_companions(old);
+            self.reevaluate_companions(new);
+            return Ok(());
+        }
         let folders = self.database.folders()?;
         ensure!(
             lexical_path_within_folders(old, &folders),
@@ -3253,7 +3712,7 @@ impl Worker {
                     .events
                     .try_send(CatalogEvent::RecordingUpdated { id, path });
             }
-            self.index_or_miss(new);
+            self.index_or_miss(new, false, false);
         } else {
             self.mark_missing_prefix(old)?;
         }
@@ -3271,6 +3730,51 @@ impl Worker {
                 .try_send(CatalogEvent::RecordingMissing { id, path });
         }
         Ok(())
+    }
+
+    /// Associations for already indexed videos are re-checked on each complete
+    /// folder scan when a candidate audio file is present but the stored
+    /// association is missing or its file changed. Unchanged associations cost
+    /// nothing extra.
+    fn refresh_unchanged_companions(&mut self, audio_files: &[PathBuf]) {
+        for audio in audio_files {
+            for video in companion_videos_for(audio) {
+                if !video.exists() || !is_video_file(&video) {
+                    continue;
+                }
+                let Ok(Some(row)) = self.database.recording_by_path(&video) else {
+                    continue;
+                };
+                let needs_refresh = match &row.companion_audio {
+                    None => true,
+                    Some(companion) => {
+                        !companion.path.exists()
+                            || crate::companion_audio::identity_changed(companion)
+                    }
+                };
+                if !needs_refresh {
+                    continue;
+                }
+                let folder_id = self.folder_for_path(&video);
+                if let Err(error) = self.index_path_mode(&video, folder_id, true, false) {
+                    self.report_error(Some(video), format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    /// A companion audio file appeared, vanished or was renamed: re-probe the
+    /// videos that may own it so their stored association reflects the disk.
+    fn reevaluate_companions(&mut self, audio: &Path) {
+        for video in companion_videos_for(audio) {
+            if !video.exists() || !is_video_file(&video) {
+                continue;
+            }
+            let folder_id = self.folder_for_path(&video);
+            if let Err(error) = self.index_path_mode(&video, folder_id, true, false) {
+                self.report_error(Some(video), format!("{error:#}"));
+            }
+        }
     }
 }
 
@@ -3453,12 +3957,21 @@ impl Catalog {
             return Err(error)
                 .with_context(|| format!("Finalize imported video {}", destination.display()));
         }
-        self.refresh(&destination)?;
-        Ok(destination)
+        let canonical = library_canonical_path(&destination).unwrap_or(destination);
+        self.enqueue(
+            WorkerCommand::RescanPath {
+                path: canonical.clone(),
+                manual: true,
+                force_probe: false,
+            },
+            true,
+        )?;
+        Ok(canonical)
     }
 
     pub fn remove_folder(&self, id: i64) -> Result<()> {
         if let Some(folder) = self.handle.database.remove_folder(id)? {
+            self.invalidate_status_counts();
             let _ = self
                 .handle
                 .event_sender
@@ -3481,9 +3994,47 @@ impl Catalog {
     }
 
     pub fn refresh(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        ensure!(path.is_absolute(), "Recording path must be absolute");
+        ensure!(
+            !has_parent_component(path),
+            "Recording path is not a valid library path"
+        );
         let folders = self.handle.database.folders()?;
-        let canonical = canonical_path_within_folders(path.as_ref(), &folders, true)?;
-        self.enqueue(WorkerCommand::RescanPath(canonical), true)
+        // Library actions also work for manual/orphan rows, but an arbitrary
+        // path outside every monitored folder must already be known.
+        let canonical = if lexical_path_within_folders(path, &folders) {
+            canonical_path_within_folders(path, &folders, true)?
+        } else {
+            ensure!(
+                self.handle.database.recording_by_path(path)?.is_some(),
+                "Recording path is outside configured recording folders"
+            );
+            library_canonical_path(path)
+                .with_context(|| format!("Open recording path {}", path.display()))?
+        };
+        ensure!(canonical.is_file(), "Recording path is not a file");
+        ensure!(is_video_file(&canonical), "Recording path is not a video");
+        // Keep a companion association in sync on an explicit refresh even when
+        // the video itself is unchanged.
+        let force_probe = self
+            .handle
+            .database
+            .recording_by_path(&canonical)?
+            .is_some_and(|recording| match &recording.companion_audio {
+                Some(companion) => {
+                    !companion.path.exists() || crate::companion_audio::identity_changed(companion)
+                }
+                None => directory_has_companion_candidate(&canonical),
+            });
+        self.enqueue(
+            WorkerCommand::RescanPath {
+                path: canonical,
+                manual: false,
+                force_probe,
+            },
+            true,
+        )
     }
 
     pub fn page(&self, query: LibraryQuery) -> Result<Page<Recording>> {
@@ -3553,39 +4104,199 @@ impl Catalog {
         result
     }
 
-    /// Renames a video beside its current location. Existing destinations are never overwritten.
-    pub fn rename_recording(&self, id: &str, new_filename: &str) -> Result<Recording> {
+    /// Re-checks one stored recording against the filesystem and refreshes a
+    /// stale `status` instead of trusting the stored value.
+    ///
+    /// This is the single resolver used by rename, delete, reveal and upload so
+    /// a recording that was marked missing by an earlier folder removal works
+    /// again as soon as its file is reachable. It refuses non-video paths and
+    /// paths that lexically escape their directory.
+    pub fn resolve_source(&self, id: &str) -> Result<ResolvedSource> {
+        let guard = self
+            .handle
+            .database
+            .recording_guard(id)?
+            .context("Recording was not found")?;
+        let stored_path = guard.path.clone();
+        ensure!(stored_path.is_absolute(), "Recording path is not absolute");
+        ensure!(
+            !has_parent_component(&stored_path),
+            "Recording path is not a valid library path"
+        );
+        ensure!(
+            is_video_file(&stored_path),
+            "Refusing to operate on a non-video path"
+        );
+        let canonical = match library_canonical_path(&stored_path) {
+            Ok(path) if path.is_file() => Some(path),
+            _ => None,
+        };
+        let Some(path) = canonical else {
+            // Missing or a disconnected root: keep the row, only record that the
+            // source is currently unavailable.
+            if guard.status != IndexStatus::Missing {
+                let _ = self
+                    .handle
+                    .database
+                    .set_status_by_id(id, IndexStatus::Missing);
+            }
+            return Ok(ResolvedSource {
+                id: id.to_owned(),
+                path: stored_path.clone(),
+                stored_path,
+                exists: false,
+                status: IndexStatus::Missing,
+                identity_matches: false,
+                companion_audio: guard.companion_audio,
+                identity: None,
+            });
+        };
+        let stamp = file_stamp(&path)?;
+        let identity_matches = match (guard.identity, stamp.identity) {
+            (Some(stored), Some(current)) => stored == current,
+            // Legacy rows predate identity and are accepted by path.
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if identity_matches && guard.status != IndexStatus::Indexed {
+            let _ = self
+                .handle
+                .database
+                .set_status_by_id(id, IndexStatus::Indexed);
+        }
+        Ok(ResolvedSource {
+            id: id.to_owned(),
+            path,
+            stored_path,
+            exists: true,
+            status: if identity_matches {
+                IndexStatus::Indexed
+            } else {
+                guard.status
+            },
+            identity_matches,
+            companion_audio: guard.companion_audio,
+            identity: stamp.identity,
+        })
+    }
+
+    /// Renames only the name shown in the library (display-name rename).
+    pub fn rename_recording_display(&self, id: &str, new_name: &str) -> Result<Recording> {
+        let title = new_name.trim();
+        ensure!(!title.is_empty(), "A recording name cannot be empty");
+        ensure!(
+            !title.chars().any(char::is_control),
+            "The recording name contains unsupported characters"
+        );
+        ensure!(
+            title.chars().count() <= 512,
+            "The recording name is too long"
+        );
+        self.handle.database.set_title_correction(id, Some(title))?;
+        self.invalidate_status_counts();
         let recording = self
             .handle
             .database
             .recording(id)?
             .context("Recording was not found")?;
+        let _ = self
+            .handle
+            .event_sender
+            .try_send(CatalogEvent::RecordingUpdated {
+                id: recording.id.clone(),
+                path: recording.path.clone(),
+            });
+        Ok(recording)
+    }
+
+    /// Renames a video beside its current location. Existing destinations are never overwritten.
+    pub fn rename_recording(&self, id: &str, new_filename: &str) -> Result<Recording> {
+        Ok(self.rename_recording_paths(id, new_filename)?.recording)
+    }
+
+    /// Physical rename that also reports every changed path so saved drafts can
+    /// be rewritten. A companion microphone file is renamed only when its name
+    /// derives from the video basename.
+    pub fn rename_recording_paths(&self, id: &str, new_filename: &str) -> Result<RenameOutcome> {
+        let resolved = self.resolve_source(id)?;
+        ensure!(resolved.exists, "Recording file is missing");
         ensure!(
-            recording.status != IndexStatus::Missing,
-            "Recording file is missing"
+            resolved.identity_matches,
+            "The selected recording was replaced; rename was refused"
         );
         validate_filename(new_filename)?;
-        let old_path = recording.path.clone();
+        let old_path = resolved.path.clone();
         let new_path = old_path
             .parent()
             .context("Recording has no parent directory")?
             .join(new_filename);
         if new_path == old_path {
-            return Ok(recording);
+            let recording = self
+                .handle
+                .database
+                .recording(id)?
+                .context("Read the recording")?;
+            return Ok(RenameOutcome {
+                recording,
+                renamed: Vec::new(),
+            });
         }
-        wait_for_stable_file(&old_path, &self.handle.stability, &self.handle.cancel)?;
-        ensure!(
-            !new_path.exists(),
-            "A file with the new name already exists"
-        );
         ensure!(
             is_video_file(&new_path),
             "The new filename must keep a supported video extension"
         );
-        fs::rename(&old_path, &new_path)
-            .with_context(|| format!("Rename {} to {}", old_path.display(), new_path.display()))?;
-        if let Err(error) = self.handle.database.rename_path(&old_path, &new_path) {
+        ensure!(
+            !new_path.exists(),
+            "A file with the new name already exists"
+        );
+        wait_for_stable_file(&old_path, &self.handle.stability, &self.handle.cancel)?;
+        let companion_plan = resolved
+            .companion_audio
+            .as_ref()
+            .and_then(|companion| companion_rename_target(&old_path, &new_path, companion));
+        if let Some((_, target)) = &companion_plan {
+            ensure!(
+                crate::companion_audio::is_companion_audio_candidate(target),
+                "Refusing to rename a non-audio companion file"
+            );
+            ensure!(
+                !target.exists(),
+                "A companion audio file with the new name already exists"
+            );
+        }
+        if let Some((from, to)) = &companion_plan {
+            fs::rename(from, to).with_context(|| {
+                format!(
+                    "Rename companion audio {} to {}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+        }
+        if let Err(error) = fs::rename(&old_path, &new_path) {
+            if let Some((from, to)) = &companion_plan {
+                let _ = fs::rename(to, from);
+            }
+            return Err(error).with_context(|| {
+                format!("Rename {} to {}", old_path.display(), new_path.display())
+            });
+        }
+        let updated_companion = resolved.companion_audio.as_ref().map(|companion| {
+            let mut updated = companion.clone();
+            if let Some((_, to)) = &companion_plan {
+                updated.path = to.clone();
+            }
+            updated
+        });
+        if let Err(error) =
+            self.handle
+                .database
+                .rename_record_by_id(id, &new_path, updated_companion.as_ref())
+        {
             let _ = fs::rename(&new_path, &old_path);
+            if let Some((from, to)) = &companion_plan {
+                let _ = fs::rename(to, from);
+            }
             return Err(error).context("Store the renamed recording");
         }
         let recording = self
@@ -3600,44 +4311,164 @@ impl Catalog {
                 id: recording.id.clone(),
                 path: recording.path.clone(),
             });
-        Ok(recording)
+        let mut renamed = vec![(old_path, new_path)];
+        if let Some(pair) = companion_plan {
+            renamed.push(pair);
+        }
+        Ok(RenameOutcome { recording, renamed })
+    }
+
+    /// Explicitly hides a recording while keeping its row and user state. The
+    /// file is never touched, and rescans do not re-add the row until it is
+    /// restored with [`Self::restore_excluded`].
+    pub fn remove_from_library(&self, id: &str) -> Result<()> {
+        let guard = self
+            .handle
+            .database
+            .recording_guard(id)?
+            .context("Recording was not found")?;
+        self.handle.database.set_excluded(id, true)?;
+        self.invalidate_status_counts();
+        let _ = self
+            .handle
+            .event_sender
+            .try_send(CatalogEvent::RecordingRemoved {
+                id: id.to_owned(),
+                path: guard.path,
+            });
+        Ok(())
+    }
+
+    /// Restores a recording removed with [`Self::remove_from_library`].
+    pub fn restore_excluded(&self, id: &str) -> Result<()> {
+        self.handle.database.restore_excluded(id)?;
+        // A folder removal or a pass while the file was gone may have left a
+        // stale status; restore to the state the disk reports now.
+        if let Some(recording) = self.handle.database.recording(id)? {
+            let reachable = library_canonical_path(&recording.path)
+                .map(|path| path.is_file())
+                .unwrap_or(false);
+            let _ = self.handle.database.set_status_by_id(
+                id,
+                if reachable {
+                    IndexStatus::Indexed
+                } else {
+                    IndexStatus::Missing
+                },
+            );
+        }
+        self.invalidate_status_counts();
+        if let Some(recording) = self.handle.database.recording(id)? {
+            let _ = self
+                .handle
+                .event_sender
+                .try_send(CatalogEvent::RecordingUpdated {
+                    id: recording.id.clone(),
+                    path: recording.path.clone(),
+                });
+        }
+        Ok(())
+    }
+
+    /// Recordings the user explicitly removed from the library.
+    pub fn excluded_recordings(&self) -> Result<Vec<Recording>> {
+        self.handle.database.excluded_recordings()
+    }
+
+    /// Explicitly associates (or clears) companion audio for one recording. A
+    /// manual association is preserved by later automatic scans while the file
+    /// still exists.
+    pub fn set_companion_audio(&self, id: &str, companion: Option<CompanionAudio>) -> Result<()> {
+        let companion = companion.map(|mut companion| {
+            companion.origin = CompanionOrigin::Manual;
+            companion
+        });
+        self.handle
+            .database
+            .set_companion_audio_json(id, companion.as_ref())?;
+        if let Some(recording) = self.handle.database.recording(id)? {
+            let _ = self
+                .handle
+                .event_sender
+                .try_send(CatalogEvent::RecordingUpdated {
+                    id: recording.id.clone(),
+                    path: recording.path.clone(),
+                });
+        }
+        Ok(())
     }
 
     /// Deletes an indexed recording only after the caller explicitly confirms the operation.
+    ///
+    /// The video and (when opted in) its positively identified companion audio
+    /// are moved to the Recycle Bin by default. A stale entry whose file is
+    /// already gone is removed without touching anything on disk.
     pub fn delete_recording(&self, id: &str, options: DeleteOptions) -> Result<()> {
         ensure!(
             options.confirmed,
             "Recording deletion requires explicit confirmation"
         );
-        let recording = self
-            .handle
-            .database
-            .recording_guard(id)?
-            .context("Recording was not found")?;
+        let resolved = self.resolve_source(id)?;
+        if !resolved.exists {
+            self.handle.database.delete_record(id)?;
+            self.invalidate_status_counts();
+            let _ = self
+                .handle
+                .event_sender
+                .try_send(CatalogEvent::RecordingRemoved {
+                    id: id.to_owned(),
+                    path: resolved.stored_path,
+                });
+            return Ok(());
+        }
         ensure!(
-            recording.status != IndexStatus::Missing,
-            "Recording file is already missing"
-        );
-        ensure!(
-            is_video_file(&recording.path),
+            is_video_file(&resolved.path),
             "Refusing to delete a non-video path"
         );
-        let folders = self.handle.database.folders()?;
-        let canonical = canonical_path_within_folders(&recording.path, &folders, true)?;
-        let expected_identity = recording
+        ensure!(
+            resolved.identity_matches,
+            "The selected recording was replaced; deletion was refused"
+        );
+        let expected_identity = resolved
             .identity
             .context("Recording file identity is unavailable; rescan it before deleting")?;
-        wait_for_stable_file(&canonical, &self.handle.stability, &self.handle.cancel)?;
-        delete_verified_file(&canonical, expected_identity, options.mode)?;
+        wait_for_stable_file(&resolved.path, &self.handle.stability, &self.handle.cancel)?;
+        let companion = if options.delete_companion_audio {
+            resolved.companion_audio.clone().filter(|companion| {
+                companion.path != resolved.path
+                    && crate::companion_audio::is_companion_audio_candidate(&companion.path)
+                    && companion.path.is_file()
+                    && companion_content_matches(companion)
+            })
+        } else {
+            None
+        };
+        let companion_identity = companion.as_ref().and_then(|companion| {
+            file_stamp(&companion.path)
+                .ok()
+                .and_then(|stamp| stamp.identity)
+        });
+        delete_verified_file(&resolved.path, expected_identity, options.mode)?;
+        let mut companion_error = None;
+        if let (Some(companion), Some(identity)) = (&companion, companion_identity)
+            && let Err(error) = delete_verified_file(&companion.path, identity, options.mode)
+        {
+            companion_error = Some(error);
+        }
         self.handle.database.delete_record(id)?;
         self.invalidate_status_counts();
         let _ = self
             .handle
             .event_sender
             .try_send(CatalogEvent::RecordingRemoved {
-                id: recording.id,
-                path: canonical,
+                id: id.to_owned(),
+                path: resolved.path,
             });
+        if let Some(error) = companion_error {
+            return Err(error).context(
+                "The video was deleted, but its companion audio file could not be removed",
+            );
+        }
         Ok(())
     }
 
@@ -3769,6 +4600,10 @@ fn validate_filename(filename: &str) -> Result<()> {
         "Filename contains invalid characters"
     );
     ensure!(!filename.ends_with('.'), "Filename has an invalid ending");
+    ensure!(
+        filename.encode_utf16().count() <= 255,
+        "Filename is too long for Windows"
+    );
     let stem = filename
         .split('.')
         .next()
@@ -5004,6 +5839,7 @@ mod tests {
                     DeleteOptions {
                         confirmed: false,
                         mode: DeleteMode::Permanent,
+                        delete_companion_audio: false,
                     },
                 )
                 .is_err()
@@ -5015,6 +5851,7 @@ mod tests {
                 DeleteOptions {
                     confirmed: true,
                     mode: DeleteMode::Permanent,
+                    delete_companion_audio: false,
                 },
             )
             .unwrap();
@@ -5144,6 +5981,7 @@ mod tests {
                     DeleteOptions {
                         confirmed: true,
                         mode: DeleteMode::Permanent,
+                        delete_companion_audio: false,
                     },
                 )
                 .is_err()
@@ -5261,6 +6099,515 @@ mod tests {
         catalog.rescan().unwrap();
         assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn removing_a_folder_hides_only_its_exclusive_recordings() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        let sub = media.join("sub");
+        let imports = root.path().join("imports");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&imports).unwrap();
+        let exclusive = fixture(&media, "Exclusive 2026.11.28 - 10.00.00.mp4");
+        let shared = fixture(&sub, "Shared 2026.11.28 - 10.00.00.mp4");
+        let source = fixture(&imports, "Imported 2026.11.28 - 10.00.00.mp4");
+
+        let catalog = open_catalog_watching(root.path(), false);
+        let media_folder = catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let sub_folder = catalog.add_folder(&sub).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let imported = catalog.import_recording(&source, media_folder.id).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 3);
+        assert!(
+            catalog
+                .recording_by_path(&imported)
+                .unwrap()
+                .unwrap()
+                .manual
+        );
+
+        catalog.remove_folder(media_folder.id).unwrap();
+        let page = catalog.page(LibraryQuery::default()).unwrap();
+        assert_eq!(page.total, 2, "only the exclusive recording is hidden");
+        assert!(
+            catalog.recording_by_path(&exclusive).unwrap().is_some(),
+            "the row is kept for a later re-add"
+        );
+        let hidden = catalog.recording_by_path(&exclusive).unwrap().unwrap();
+        assert!(hidden.folder_id.is_none());
+        assert!(!hidden.is_visible());
+        assert_eq!(
+            catalog
+                .recording_by_path(&shared)
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            Some(sub_folder.id)
+        );
+        let imported_row = catalog.recording_by_path(&imported).unwrap().unwrap();
+        assert!(imported_row.manual);
+        assert!(imported_row.is_visible());
+        assert!(exclusive.exists() && shared.exists() && imported.exists());
+    }
+
+    #[test]
+    fn readding_a_folder_rediscovers_rows_and_preserves_user_state() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Kept 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        let folder = catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+        catalog.set_favorite(&recording.id, true).unwrap();
+        catalog
+            .set_correction(
+                &recording.id,
+                Some(&RecordingCorrection {
+                    title: Some("Kept title".to_owned()),
+                    ..RecordingCorrection::default()
+                }),
+            )
+            .unwrap();
+        catalog
+            .set_upload_state(
+                &recording.id,
+                UploadStatus::Completed,
+                Some("https://example.test/v/kept"),
+            )
+            .unwrap();
+
+        catalog.remove_folder(folder.id).unwrap();
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 0);
+        assert!(catalog.recording(&recording.id).unwrap().is_some());
+
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let page = catalog.page(LibraryQuery::default()).unwrap();
+        assert_eq!(page.total, 1);
+        let restored = &page.items[0];
+        assert_eq!(restored.id, recording.id);
+        assert!(restored.favorite);
+        assert_eq!(restored.title, "Kept title");
+        assert_eq!(
+            restored.share_url.as_deref(),
+            Some("https://example.test/v/kept")
+        );
+        assert_eq!(catalog.status().unwrap().favorites, 1);
+    }
+
+    #[test]
+    fn a_disconnected_root_never_deletes_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        let offline = root.path().join("media-offline");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Drive 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+
+        fs::rename(&media, &offline).unwrap();
+        catalog.rescan().unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert!(
+            catalog.recording(&recording.id).unwrap().is_some(),
+            "a temporarily unavailable root must not remove rows"
+        );
+        assert!(catalog.recording_by_path(&path).unwrap().is_some());
+
+        fs::rename(&offline, &media).unwrap();
+        let resolved = catalog.resolve_source(&recording.id).unwrap();
+        assert!(resolved.exists);
+        catalog.rescan().unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 1);
+    }
+
+    #[test]
+    fn remove_from_library_survives_rescans_and_can_be_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Hidden 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+        catalog.set_favorite(&recording.id, true).unwrap();
+
+        catalog.remove_from_library(&recording.id).unwrap();
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 0);
+        assert!(catalog.recording(&recording.id).unwrap().unwrap().excluded);
+        assert_eq!(catalog.excluded_recordings().unwrap().len(), 1);
+        assert!(
+            path.exists(),
+            "removing from the library never touches files"
+        );
+
+        catalog.rescan().unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 0);
+        assert!(catalog.recording(&recording.id).unwrap().unwrap().excluded);
+
+        catalog.restore_excluded(&recording.id).unwrap();
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 1);
+        assert!(catalog.excluded_recordings().unwrap().is_empty());
+        assert!(catalog.recording(&recording.id).unwrap().unwrap().favorite);
+    }
+
+    #[test]
+    fn a_stale_missing_entry_can_be_removed_without_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Gone 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+        fs::remove_file(&path).unwrap();
+
+        catalog
+            .delete_recording(&recording.id, DeleteOptions::recycle_bin_confirmed())
+            .unwrap();
+        assert!(catalog.recording(&recording.id).unwrap().is_none());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 0);
+    }
+
+    #[test]
+    fn display_rename_changes_only_the_library_name() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Original 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+        catalog.set_favorite(&recording.id, true).unwrap();
+
+        let renamed = catalog
+            .rename_recording_display(&recording.id, "  My display name  ")
+            .unwrap();
+        assert_eq!(renamed.title, "My display name");
+        assert_eq!(renamed.path, recording.path);
+        assert!(path.exists());
+        assert!(renamed.favorite);
+
+        fs::remove_file(&path).unwrap();
+        let missing_rename = catalog
+            .rename_recording_display(&recording.id, "Renamed while missing")
+            .unwrap();
+        assert_eq!(missing_rename.title, "Renamed while missing");
+    }
+
+    #[test]
+    fn physical_rename_moves_a_derived_companion_and_rolls_back_on_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let video = fixture(&media, "Clip 2026.11.28 - 10.00.00.mp4");
+        let mic = fixture(&media, "Clip 2026.11.28 - 10.00.00.m4a");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&video).unwrap().unwrap();
+        catalog.set_favorite(&recording.id, true).unwrap();
+        catalog
+            .set_companion_audio(
+                &recording.id,
+                Some(CompanionAudio {
+                    path: mic.clone(),
+                    kind: crate::companion_audio::CompanionKind::Microphone,
+                    origin: CompanionOrigin::Manual,
+                    ..CompanionAudio::default()
+                }),
+            )
+            .unwrap();
+
+        let outcome = catalog
+            .rename_recording_paths(&recording.id, "Renamed.mp4")
+            .unwrap();
+        let new_video = media.join("Renamed.mp4");
+        let new_mic = media.join("Renamed.m4a");
+        assert!(!video.exists() && new_video.exists());
+        assert!(!mic.exists() && new_mic.exists());
+        assert_eq!(outcome.renamed.len(), 2);
+        assert_eq!(outcome.recording.path, new_video);
+        assert!(outcome.recording.favorite);
+        let companion = outcome.recording.companion_audio.unwrap();
+        assert_eq!(companion.path, new_mic);
+        assert_eq!(companion.origin, CompanionOrigin::Manual);
+
+        // A companion target that already exists aborts before touching either file.
+        let second = fixture(&media, "Second 2026.11.28 - 10.00.00.mp4");
+        let second_mic = fixture(&media, "Second 2026.11.28 - 10.00.00.m4a");
+        catalog.rescan().unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let second_recording = catalog.recording_by_path(&second).unwrap().unwrap();
+        catalog
+            .set_companion_audio(
+                &second_recording.id,
+                Some(CompanionAudio {
+                    path: second_mic.clone(),
+                    origin: CompanionOrigin::Manual,
+                    ..CompanionAudio::default()
+                }),
+            )
+            .unwrap();
+        fixture(&media, "Blocked.m4a");
+        let error = catalog
+            .rename_recording_paths(&second_recording.id, "Blocked.mp4")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("companion audio"));
+        assert!(second.exists() && second_mic.exists());
+        assert!(!media.join("Blocked.mp4").exists());
+    }
+
+    #[test]
+    fn a_companion_with_an_unrelated_name_is_not_renamed() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let video = fixture(&media, "Video.mp4");
+        let mic = fixture(&media, "unrelated microphone.m4a");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&video).unwrap().unwrap();
+        catalog
+            .set_companion_audio(
+                &recording.id,
+                Some(CompanionAudio {
+                    path: mic.clone(),
+                    origin: CompanionOrigin::Manual,
+                    ..CompanionAudio::default()
+                }),
+            )
+            .unwrap();
+        let outcome = catalog
+            .rename_recording_paths(&recording.id, "Video renamed.mp4")
+            .unwrap();
+        assert_eq!(outcome.renamed.len(), 1);
+        assert!(mic.exists());
+        assert_eq!(outcome.recording.companion_audio.unwrap().path, mic);
+    }
+
+    #[test]
+    fn companion_audio_files_are_never_indexed_as_recordings() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let video = fixture(&media, "With mic.mp4");
+        let mic = fixture(&media, "With mic.m4a");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 1);
+        assert!(catalog.recording_by_path(&video).unwrap().is_some());
+        assert!(catalog.recording_by_path(&mic).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_source_refreshes_a_stale_missing_status() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let path = fixture(&media, "Stale 2026.11.28 - 10.00.00.mp4");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&path).unwrap().unwrap();
+        catalog
+            .handle
+            .database
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE recordings SET status = 'missing' WHERE id = ?1",
+                [&recording.id],
+            )
+            .unwrap();
+
+        let resolved = catalog.resolve_source(&recording.id).unwrap();
+        assert!(resolved.exists);
+        assert!(resolved.identity_matches);
+        assert_eq!(resolved.status, IndexStatus::Indexed);
+        let refreshed = catalog.recording(&recording.id).unwrap().unwrap();
+        assert_eq!(refreshed.status, IndexStatus::Indexed);
+
+        let outcome = catalog
+            .rename_recording_paths(&recording.id, "Stale renamed.mp4")
+            .unwrap();
+        assert_eq!(outcome.recording.path, media.join("Stale renamed.mp4"));
+    }
+
+    #[test]
+    fn legacy_orphaned_missing_rows_start_hidden() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("library.sqlite3");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE recordings (
+                     id TEXT PRIMARY KEY,
+                     path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                     folder_id INTEGER,
+                     filename TEXT NOT NULL,
+                     detected_game TEXT,
+                     detected_recorded_at_ms INTEGER NOT NULL,
+                     duration_ms INTEGER NOT NULL DEFAULT 0,
+                     width INTEGER NOT NULL DEFAULT 0,
+                     height INTEGER NOT NULL DEFAULT 0,
+                     fps REAL NOT NULL DEFAULT 0,
+                     video_codec TEXT NOT NULL DEFAULT '',
+                     audio_codec TEXT NOT NULL DEFAULT '',
+                     audio_tracks_json TEXT NOT NULL DEFAULT '[]',
+                     bitrate INTEGER NOT NULL DEFAULT 0,
+                     file_size INTEGER NOT NULL DEFAULT 0,
+                     modified_ns INTEGER NOT NULL DEFAULT 0,
+                     hdr INTEGER NOT NULL DEFAULT 0,
+                     color_json TEXT NOT NULL DEFAULT '{}',
+                     source TEXT NOT NULL DEFAULT 'other',
+                     status TEXT NOT NULL DEFAULT 'indexing',
+                     error TEXT,
+                     favorite INTEGER NOT NULL DEFAULT 0,
+                     upload_status TEXT NOT NULL DEFAULT 'not_uploaded',
+                     share_url TEXT,
+                     indexed_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        for index in 0..10 {
+            connection
+                .execute(
+                    "INSERT INTO recordings (
+                         id, path, folder_id, filename, detected_recorded_at_ms,
+                         status, indexed_at_ms
+                     ) VALUES (?1, ?2, NULL, ?3, 1700000000000, 'missing', 1700000000000)",
+                    params![
+                        format!("legacy-{index}"),
+                        format!("C:\\missing\\clip-{index}.mp4"),
+                        format!("clip-{index}.mp4")
+                    ],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let catalog = open_catalog_watching(root.path(), false);
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        assert_eq!(catalog.page(LibraryQuery::default()).unwrap().total, 0);
+        let status = catalog.status().unwrap();
+        assert_eq!(status.total, 0);
+        assert_eq!(status.missing, 0);
+        assert!(catalog.excluded_recordings().unwrap().is_empty());
+        assert!(
+            catalog.recording("legacy-0").unwrap().is_some(),
+            "migration hides the rows instead of deleting them"
+        );
+    }
+
+    #[test]
+    fn saved_drafts_follow_a_renamed_source_path() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::open(root.path()).unwrap();
+        let old = PathBuf::from(r"C:\Clips\Old clip.mp4");
+        let new = PathBuf::from(r"C:\Clips\New clip.mp4");
+        storage
+            .save_draft(
+                "renamed",
+                &serde_json::json!({ "segments": [{ "path": old.to_string_lossy() }] }),
+            )
+            .unwrap();
+        storage
+            .save_draft(
+                "other",
+                &serde_json::json!({ "segments": [{ "path": r"C:\Clips\Other.mp4" }] }),
+            )
+            .unwrap();
+        assert_eq!(storage.rewrite_source_path(&old, &new).unwrap(), 1);
+        let draft: serde_json::Value = storage.load_draft("renamed").unwrap().unwrap();
+        assert_eq!(
+            draft["segments"][0]["path"].as_str(),
+            Some(new.to_string_lossy().as_ref())
+        );
+        let other: serde_json::Value = storage.load_draft("other").unwrap().unwrap();
+        assert_eq!(
+            other["segments"][0]["path"].as_str(),
+            Some(r"C:\Clips\Other.mp4")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_moves_the_video_and_only_opted_in_companion_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+        let video = fixture(&media, "Delete me.mp4");
+        let mic = fixture(&media, "Delete me.m4a");
+        let catalog = open_catalog_watching(root.path(), false);
+        catalog.add_folder(&media).unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let recording = catalog.recording_by_path(&video).unwrap().unwrap();
+        catalog
+            .set_companion_audio(
+                &recording.id,
+                Some(CompanionAudio {
+                    path: mic.clone(),
+                    origin: CompanionOrigin::Manual,
+                    ..CompanionAudio::default()
+                }),
+            )
+            .unwrap();
+        catalog
+            .delete_recording(
+                &recording.id,
+                DeleteOptions {
+                    confirmed: true,
+                    mode: DeleteMode::RecycleBin,
+                    delete_companion_audio: false,
+                },
+            )
+            .unwrap();
+        assert!(!video.exists());
+        assert!(mic.exists(), "companion audio is opt-in only");
+        assert!(catalog.recording(&recording.id).unwrap().is_none());
+
+        let video2 = fixture(&media, "Delete both.mp4");
+        let mic2 = fixture(&media, "Delete both.m4a");
+        catalog.rescan().unwrap();
+        assert!(catalog.wait_until_idle(Duration::from_secs(5)).unwrap());
+        let second = catalog.recording_by_path(&video2).unwrap().unwrap();
+        catalog
+            .set_companion_audio(
+                &second.id,
+                Some(CompanionAudio {
+                    path: mic2.clone(),
+                    origin: CompanionOrigin::Manual,
+                    ..CompanionAudio::default()
+                }),
+            )
+            .unwrap();
+        catalog
+            .delete_recording(
+                &second.id,
+                DeleteOptions {
+                    confirmed: true,
+                    mode: DeleteMode::RecycleBin,
+                    delete_companion_audio: true,
+                },
+            )
+            .unwrap();
+        assert!(!video2.exists());
+        assert!(!mic2.exists());
     }
 
     #[cfg(windows)]

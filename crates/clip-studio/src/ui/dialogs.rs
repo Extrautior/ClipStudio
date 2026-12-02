@@ -4,6 +4,7 @@ use super::*;
 use crate::app::{ExportOptions, format_bytes};
 use eframe::egui::vec2;
 use noisetoggle_clip_studio::media_install::{self, InstallStage, MediaHealth};
+use noisetoggle_clip_studio::queue::DeliveryOption;
 
 const DIALOG_WIDTH: f32 = 440.0;
 const SHARE_DIALOG_WIDTH: f32 = 500.0;
@@ -25,10 +26,67 @@ pub(super) fn dialogs(studio: &mut Studio, context: &egui::Context) {
         delete_confirmation(studio, context, &id);
     } else if studio.confirm_start_new_edit {
         start_new_edit_confirmation(studio, context);
+    } else if studio.removed_recordings.is_some() {
+        removed_recordings_dialog(studio, context);
     } else if studio.rename_target.is_some() {
         rename_dialog(studio, context);
     } else if studio.share_confirmation.is_some() {
         share_dialog(studio, context);
+    }
+}
+
+fn removed_recordings_dialog(studio: &mut Studio, context: &egui::Context) {
+    let mut restore = None;
+    let mut close = false;
+    let removed = studio.removed_recordings.clone().unwrap_or_default();
+    let response = dialog_modal(context, "clip-studio-removed-dialog", DIALOG_WIDTH, |ui| {
+        dialog_header(
+            ui,
+            "Removed recordings",
+            "Recordings hidden with Remove from library. Their files were never deleted.",
+        );
+        if removed.is_empty() {
+            ui.label(theme::muted_text("No recordings have been removed."));
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for recording in &removed {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width() - 96.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&recording.title).color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(theme::muted_text(
+                                        recording.path.display().to_string(),
+                                    ))
+                                    .truncate(),
+                                );
+                            });
+                            if dialog_secondary_button(ui, "Restore").clicked() {
+                                restore = Some(recording.id.clone());
+                            }
+                        });
+                        ui.add_space(theme::S2);
+                    }
+                });
+        }
+        dialog_actions(ui, |ui| {
+            if dialog_secondary_button(ui, "Close").clicked() {
+                close = true;
+            }
+        });
+    });
+    if let Some(id) = restore {
+        studio.restore_removed_recording(&id);
+    }
+    if close || response.should_close() {
+        studio.removed_recordings = None;
     }
 }
 
@@ -250,32 +308,125 @@ fn heavy_export_confirmation(studio: &mut Studio, context: &egui::Context) {
 }
 
 fn delete_confirmation(studio: &mut Studio, context: &egui::Context, id: &str) {
-    let title = studio
-        .clips
-        .iter()
-        .find(|clip| clip.id == id)
-        .map_or("this recording", |clip| clip.title.as_str())
-        .to_owned();
+    let recording = studio.catalog.recording(id).ok().flatten();
+    let resolved = studio.catalog.resolve_source(id).ok();
+    let file_missing = resolved.as_ref().is_some_and(|source| !source.exists);
+    let title = recording
+        .as_ref()
+        .map(|recording| recording.title.clone())
+        .or_else(|| {
+            studio
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .map(|clip| clip.title.clone())
+        })
+        .unwrap_or_else(|| "this recording".to_owned());
+    let video_path = resolved
+        .as_ref()
+        .map(|source| source.path.clone())
+        .or_else(|| recording.as_ref().map(|recording| recording.path.clone()));
+    let companion = recording
+        .as_ref()
+        .and_then(|recording| recording.companion_audio.clone())
+        .filter(|companion| companion.path.is_file());
+    let has_edit = studio.has_saved_project(id);
+
+    let armed_id = egui::Id::new(("clip-studio-delete-armed", id));
+    let include_id = egui::Id::new(("clip-studio-delete-companion", id));
+    let mut armed = context.data(|data| data.get_temp::<bool>(armed_id).unwrap_or(false));
+    let mut include_companion =
+        context.data(|data| data.get_temp::<bool>(include_id).unwrap_or(true));
+
     let mut cancel = false;
+    let mut remove = false;
+    let mut arm = false;
     let mut delete = false;
 
     let response = dialog_modal(context, "clip-studio-delete-dialog", DIALOG_WIDTH, |ui| {
         dialog_header(
             ui,
-            "Delete recording?",
-            "The file moves out of the library; this cannot be undone.",
+            if file_missing {
+                "Remove missing recording?"
+            } else if armed {
+                "Delete from disk?"
+            } else {
+                "Remove or delete recording?"
+            },
+            if file_missing {
+                "The video file is already missing. Its library entry can be removed."
+            } else if armed {
+                "The files move to the Recycle Bin. This can be undone from Windows."
+            } else {
+                "Remove only hides it here. Delete removes the files from disk."
+            },
         );
         ui.label(
             RichText::new(format!("“{title}”"))
                 .font(theme::semibold(theme::SIZE_BODY))
                 .color(theme::TEXT),
         );
+        ui.add_space(theme::S2);
+        dialog_field_label(ui, "Files");
+        if let Some(path) = &video_path {
+            dialog_note(
+                ui,
+                &if file_missing {
+                    format!("Video (missing): {}", path.display())
+                } else {
+                    format!("Video: {}", path.display())
+                },
+            );
+        }
+        if let Some(companion) = &companion {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut include_companion, "Delete companion audio too");
+                ui.label(theme::small_text(companion.kind.label()));
+            });
+            dialog_note(ui, &format!("Audio: {}", companion.path.display()));
+        }
+        ui.add_space(theme::S2);
+        if has_edit {
+            ui.label(
+                RichText::new("A saved edit exists for this recording. It stays saved.")
+                    .font(theme::small())
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+        if !armed {
+            ui.label(theme::small_text(
+                "Remove from library keeps the file, its saved edit, favorites and upload state.",
+            ));
+        } else if !file_missing {
+            ui.label(
+                RichText::new("Confirm to move the listed files to the Recycle Bin.")
+                    .font(theme::small())
+                    .color(theme::DANGER),
+            );
+        }
         dialog_actions(ui, |ui| {
-            if dialog_danger_button(ui, "Delete recording").clicked() {
-                delete = true;
-            }
-            if dialog_secondary_button(ui, "Cancel").clicked() {
-                cancel = true;
+            if armed {
+                let label = if file_missing {
+                    "Remove missing entry"
+                } else {
+                    "Move to Recycle Bin"
+                };
+                if dialog_danger_button(ui, label).clicked() {
+                    delete = true;
+                }
+                if dialog_secondary_button(ui, "Back").clicked() {
+                    cancel = true;
+                }
+            } else {
+                if dialog_danger_button(ui, "Delete from disk…").clicked() {
+                    arm = true;
+                }
+                if dialog_secondary_button(ui, "Remove from library").clicked() {
+                    remove = true;
+                }
+                if dialog_secondary_button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
             }
         });
     });
@@ -283,12 +434,33 @@ fn delete_confirmation(studio: &mut Studio, context: &egui::Context, id: &str) {
     if response.should_close() {
         cancel = true;
     }
-    if delete {
-        studio.confirm_delete = None;
-        studio.delete_recording(id);
-    } else if cancel {
-        studio.confirm_delete = None;
+    if arm {
+        armed = true;
     }
+    if cancel {
+        armed = false;
+        studio.confirm_delete = None;
+    } else if remove {
+        armed = false;
+        studio.confirm_delete = None;
+        studio.remove_from_library(id);
+    } else if delete {
+        armed = false;
+        studio.confirm_delete = None;
+        studio.delete_recording(id, include_companion);
+    }
+    context.data_mut(|data| {
+        if armed {
+            data.insert_temp(armed_id, true);
+        } else {
+            data.remove::<bool>(armed_id);
+        }
+        if include_companion {
+            data.insert_temp(include_id, true);
+        } else {
+            data.insert_temp(include_id, false);
+        }
+    });
 }
 
 fn start_new_edit_confirmation(studio: &mut Studio, context: &egui::Context) {
@@ -354,13 +526,17 @@ fn rename_dialog(studio: &mut Studio, context: &egui::Context) {
         dialog_header(
             ui,
             "Rename recording",
-            "Choose the name used for this recording in the library.",
+            if studio.rename_also_file {
+                "Renames the video file on disk."
+            } else {
+                "Changes only the name shown in Clip Studio. The file keeps its name."
+            },
         );
-        dialog_field_label(ui, "File name");
+        dialog_field_label(ui, "Name");
         let edit = ui.add_sized(
             [ui.available_width(), theme::H],
             egui::TextEdit::singleline(&mut studio.rename_text)
-                .hint_text("Recording file name")
+                .hint_text("Recording name")
                 .margin(Vec2::new(8.0, 5.0)),
         );
         if !edit.has_focus() {
@@ -368,6 +544,13 @@ fn rename_dialog(studio: &mut Studio, context: &egui::Context) {
         }
         if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             rename = true;
+        }
+        ui.add_space(theme::S2);
+        ui.checkbox(&mut studio.rename_also_file, "Also rename the file on disk");
+        if studio.rename_also_file {
+            ui.label(theme::small_text(
+                "The video keeps its extension. A companion microphone file is renamed too only when its name derives from the video name.",
+            ));
         }
         ui.label(theme::small_text(
             "Enter renames · Esc cancels. The extension is added when omitted.",
@@ -389,6 +572,7 @@ fn rename_dialog(studio: &mut Studio, context: &egui::Context) {
         studio.apply_rename();
     } else if cancel {
         studio.rename_target = None;
+        studio.rename_also_file = false;
     }
 }
 
@@ -436,10 +620,11 @@ fn share_dialog(studio: &mut Studio, context: &egui::Context) {
     };
     let destination_id = egui::Id::new(SHARE_DESTINATION_ID);
     let clip_key = confirmation.clip_id.clone();
-    let stored_destination = context.data(|data| data.get_temp::<(String, bool)>(destination_id));
-    let mut share_to_fireshare = match stored_destination {
-        Some((clip_id, share)) if clip_id == clip_key => share,
-        _ => true,
+    let stored_destination =
+        context.data(|data| data.get_temp::<(String, DeliveryOption)>(destination_id));
+    let mut delivery = match stored_destination {
+        Some((clip_id, delivery)) if clip_id == clip_key => delivery,
+        _ => DeliveryOption::SaveAndShare,
     };
     let mut confirmed = None;
     let mut cancelled = false;
@@ -457,11 +642,15 @@ fn share_dialog(studio: &mut Studio, context: &egui::Context) {
                     .as_deref()
                     .unwrap_or("Choose the output quality and delivery."),
             );
-            egui::ScrollArea::vertical()
+            let body = egui::ScrollArea::vertical()
                 .id_salt("clip-studio-share-body")
                 .max_height(SHARE_BODY_MAX_HEIGHT)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
+                .auto_shrink([false, true]);
+            let body = match qa_share_scroll() {
+                Some(offset) => body.vertical_scroll_offset(offset),
+                None => body,
+            };
+            body.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     share_quality_controls(
                         ui,
@@ -488,27 +677,42 @@ fn share_dialog(studio: &mut Studio, context: &egui::Context) {
                     ui.add_space(theme::S1);
                     if choice_row(
                         ui,
-                        !share_to_fireshare,
+                        delivery == DeliveryOption::SaveToDisk,
                         "Save to disk",
                         Some("Your output folder"),
                         Some("Keeps the clip local. Nothing is uploaded."),
                     ) {
-                        share_to_fireshare = false;
+                        delivery = DeliveryOption::SaveToDisk;
                     }
                     ui.add_space(theme::S1);
                     if choice_row(
                         ui,
-                        share_to_fireshare,
+                        delivery == DeliveryOption::SaveAndShare,
                         "Save and share to Fireshare",
                         Some("Server link"),
-                        Some("Uploads the export and returns a share link."),
+                        Some("Keeps the export and uploads a copy to Fireshare."),
                     ) {
-                        share_to_fireshare = true;
+                        delivery = DeliveryOption::SaveAndShare;
+                    }
+                    ui.add_space(theme::S1);
+                    if choice_row(
+                        ui,
+                        delivery == DeliveryOption::ShareOnly,
+                        "Share to Fireshare only",
+                        Some("No local copy"),
+                        Some("Uploads a temporary export and removes it after the upload."),
+                    ) {
+                        delivery = DeliveryOption::ShareOnly;
                     }
 
-                    if share_to_fireshare {
+                    if delivery.is_upload() {
                         ui.add_space(theme::S2);
                         theme::detail_row(ui, "Server", &server_label);
+                        if delivery == DeliveryOption::ShareOnly {
+                            ui.label(theme::small_text(
+                                "Renders a temporary copy in Clip Studio's data folder, uploads it, then removes it. The original recording is never deleted.",
+                            ));
+                        }
                         share_delivery_controls(
                             ui,
                             ShareDeliveryFields {
@@ -543,13 +747,13 @@ fn share_dialog(studio: &mut Studio, context: &egui::Context) {
                     }
                 });
             dialog_actions(ui, |ui| {
-                let primary_label = if share_to_fireshare {
+                let primary_label = if delivery.is_upload() {
                     "Export & Share"
                 } else {
                     "Export"
                 };
                 if dialog_primary_button(ui, primary_label).clicked() {
-                    confirmed = Some(share_to_fireshare);
+                    confirmed = Some(delivery);
                 }
                 if dialog_secondary_button(ui, "Cancel").clicked() {
                     cancelled = true;
@@ -562,14 +766,14 @@ fn share_dialog(studio: &mut Studio, context: &egui::Context) {
     );
 
     context.data_mut(|data| {
-        data.insert_temp(destination_id, (clip_key, share_to_fireshare));
+        data.insert_temp(destination_id, (clip_key, delivery));
     });
     if response.should_close() {
         cancelled = true;
     }
-    if let Some(share) = confirmed {
+    if let Some(delivery) = confirmed {
         studio.set_preview_export_options(&confirmation.options);
-        studio.confirm_configured_export(confirmation, share);
+        studio.confirm_configured_export(confirmation, delivery);
     } else if preview {
         studio.set_preview_export_options(&confirmation.options);
     } else if cancelled {
@@ -1025,4 +1229,15 @@ fn encode_quality_note(quality: &str) -> &'static str {
         "smaller" => "Reduces file size with lighter encoding detail.",
         _ => "Balances detail and file size.",
     }
+}
+
+/// QA-only: fixed scroll offset for the share dialog body so a screenshot
+/// harness can capture the delivery section. `None` in normal use.
+fn qa_share_scroll() -> Option<f32> {
+    static OFFSET: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::env::var("NOISETOGGLE_CLIP_STUDIO_QA_SHARE_SCROLL")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
 }

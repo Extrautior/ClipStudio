@@ -78,6 +78,8 @@ pub(super) fn audio_inspector(studio: &mut Studio, ui: &mut egui::Ui) {
     // Model operations run after the ordinary mix write-back, so a save can
     // never put a stale `removed` flag back over a restore.
     let mut pending_action: Option<AudioInspectorAction> = None;
+    // True = associate/replace the microphone file, false = remove it.
+    let mut companion_action: Option<bool> = None;
     // Unlinked clips stay relinkable while exactly aligned with this segment.
     let relinkable_clips: Vec<(u64, String)> = studio
         .project
@@ -313,6 +315,8 @@ pub(super) fn audio_inspector(studio: &mut Studio, ui: &mut egui::Ui) {
         }
     }
 
+    companion_file_section(ui, &tracks, &mut companion_action);
+
     if !relinkable_clips.is_empty() {
         ui.add_space(theme::S2);
         theme::section_title(ui, "Unlinked audio");
@@ -514,6 +518,17 @@ pub(super) fn audio_inspector(studio: &mut Studio, ui: &mut egui::Ui) {
         studio.audition_audio_track(next_preview_solo);
     }
 
+    // The association changes every segment of this source, so it is applied
+    // immediately and the stale mix snapshot above is never written back.
+    if let Some(associate) = companion_action {
+        if associate {
+            studio.choose_companion_for_segment(index);
+        } else {
+            studio.clear_companion_for_segment(index);
+        }
+        return;
+    }
+
     let master_changed = master_gain
         != studio
             .project
@@ -608,6 +623,78 @@ fn removed_sources(tracks: &[AudioTrackSettings]) -> Vec<(u32, String)> {
         .filter(|track| track.removed)
         .map(|track| (track.track_id, track_label(track)))
         .collect()
+}
+
+/// Manual microphone-file association for the selected clip.
+///
+/// Automatic detection never guesses when several candidates exist, so this is
+/// the escape hatch: associate, replace, or remove the companion file for every
+/// segment of the same recording.
+fn companion_file_section(
+    ui: &mut egui::Ui,
+    tracks: &[AudioTrackSettings],
+    action: &mut Option<bool>,
+) {
+    ui.add_space(theme::S2);
+    theme::section_title(ui, "Microphone file");
+    let companion = tracks.iter().find(|track| track.is_companion());
+    match companion.and_then(|track| track.companion.as_ref()) {
+        Some(audio) => {
+            let name = audio
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| audio.path.display().to_string(), str::to_owned);
+            let missing = companion.is_some_and(|track| track.companion_unavailable);
+            let text = if missing {
+                format!("{name} (missing)")
+            } else {
+                name.clone()
+            };
+            ui.label(
+                RichText::new(text)
+                    .font(theme::small())
+                    .color(if missing {
+                        theme::TEXT_FAINT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+            )
+            .on_hover_text(if missing {
+                "The file is not on disk. The association and its mix are kept; restore the file to hear it."
+            } else {
+                "Separate recording-owned audio, mixed beside the embedded streams in both modes."
+            });
+            ui.add_space(theme::S1);
+            ui.horizontal(|ui| {
+                if theme::ghost_button(ui, "Replace…")
+                    .on_hover_text("Choose a different microphone file for this recording")
+                    .clicked()
+                {
+                    *action = Some(true);
+                }
+                if theme::ghost_button(ui, "Remove")
+                    .on_hover_text("Unlink the microphone file from every clip of this recording")
+                    .clicked()
+                {
+                    *action = Some(false);
+                }
+            });
+        }
+        None => {
+            ui.label(
+                theme::muted_text("No separate microphone file is associated with this recording.")
+                    .font(theme::small()),
+            );
+            ui.add_space(theme::S1);
+            if theme::ghost_button(ui, "Associate microphone file…")
+                .on_hover_text("Pick the recorder's separate microphone file for this recording")
+                .clicked()
+            {
+                *action = Some(true);
+            }
+        }
+    }
 }
 
 /// Context menu for one segment's linked audio source.
@@ -866,6 +953,7 @@ fn ensure_individual_for_stem(studio: &mut Studio, segment: usize, track_id: u32
     let needs_switch = project.segments.get(segment).is_some_and(|segment| {
         segment.resolved_audio_mode() == AudioMode::Combined
             && segment.combined_audio_track_id() != Some(track_id)
+            && !segment.is_companion_track(track_id)
     });
     if !needs_switch {
         return;
@@ -962,18 +1050,43 @@ fn playing_line(mode: AudioMode, combined: Option<u32>, tracks: &[AudioTrackSett
         return "No audio sources".to_owned();
     }
     match mode {
-        AudioMode::Combined => combined
-            .and_then(|id| tracks.iter().find(|track| track.track_id == id))
-            .map_or_else(
-                || "Playing: original mix".to_owned(),
-                |track| format!("Playing: {}", track_label(track)),
-            ),
+        AudioMode::Combined => {
+            let mix = combined
+                .and_then(|id| tracks.iter().find(|track| track.track_id == id))
+                .map_or_else(
+                    || "Playing: original mix".to_owned(),
+                    |track| format!("Playing: {}", track_label(track)),
+                );
+            // The microphone file is not inside the combined stream, so it
+            // sounds beside it and must be named here.
+            let companions = tracks
+                .iter()
+                .filter(|track| track.is_companion())
+                .filter(|track| {
+                    !track.removed
+                        && track.enabled
+                        && !track.muted
+                        && !track.companion_unavailable
+                        && track.gain > f64::EPSILON
+                })
+                .map(track_label)
+                .collect::<Vec<_>>();
+            if companions.is_empty() {
+                mix
+            } else {
+                format!("{mix} + {}", companions.join(", "))
+            }
+        }
         AudioMode::Individual => {
             let audible = tracks
                 .iter()
                 .filter(|track| Some(track.track_id) != combined)
                 .filter(|track| {
-                    !track.removed && track.enabled && !track.muted && track.gain > f64::EPSILON
+                    !track.removed
+                        && track.enabled
+                        && !track.muted
+                        && !track.companion_unavailable
+                        && track.gain > f64::EPSILON
                 })
                 .map(track_label)
                 .collect::<Vec<_>>();
@@ -1086,12 +1199,30 @@ fn audio_mode_summary(
         return "No embedded audio sources".to_owned();
     }
     match mode {
-        AudioMode::Combined => combined
-            .and_then(|id| tracks.iter().find(|track| track.track_id == id))
-            .map_or_else(
-                || "Combined mix".to_owned(),
-                |track| format!("Combined mix: {}", track_label(track)),
-            ),
+        AudioMode::Combined => {
+            let mix = combined
+                .and_then(|id| tracks.iter().find(|track| track.track_id == id))
+                .map_or_else(
+                    || "Combined mix".to_owned(),
+                    |track| format!("Combined mix: {}", track_label(track)),
+                );
+            let companions = tracks
+                .iter()
+                .filter(|track| track.is_companion())
+                .filter(|track| {
+                    !track.removed
+                        && track.enabled
+                        && !track.muted
+                        && !track.companion_unavailable
+                        && track.gain > f64::EPSILON
+                })
+                .count();
+            match companions {
+                0 => mix,
+                1 => format!("{mix} + 1 microphone"),
+                count => format!("{mix} + {count} microphones"),
+            }
+        }
         AudioMode::Individual => {
             let separate = || {
                 tracks
@@ -1101,7 +1232,11 @@ fn audio_mode_summary(
             let total = separate().count();
             let audible = separate()
                 .filter(|track| {
-                    !track.removed && track.enabled && !track.muted && track.gain > f64::EPSILON
+                    !track.removed
+                        && track.enabled
+                        && !track.muted
+                        && !track.companion_unavailable
+                        && track.gain > f64::EPSILON
                 })
                 .count();
             match total {
@@ -1349,6 +1484,7 @@ fn source_badge(
         Some((status, _)) => match status.as_str() {
             "PREVIEW SOLO" => ("Solo", theme::ACCENT),
             "REMOVED" => ("Removed", theme::TEXT_FAINT),
+            "UNAVAILABLE" => ("Missing", theme::TEXT_FAINT),
             "BYPASSED" | "INDIVIDUAL ONLY" | "SOURCE OFF" | "MASTER MIX OFF" => {
                 ("Off", theme::TEXT_FAINT)
             }
@@ -1368,11 +1504,19 @@ fn source_status(
     let is_combined = combined == Some(track.track_id);
     if track.removed {
         Some(("REMOVED".to_owned(), MUTED))
+    } else if track.is_companion() && track.companion_unavailable {
+        Some(("UNAVAILABLE".to_owned(), MUTED))
     } else if previewing {
         Some(("PREVIEW SOLO".to_owned(), ACCENT))
     } else if mode == AudioMode::Individual && is_combined {
         Some(("BYPASSED".to_owned(), MUTED))
-    } else if mode == AudioMode::Combined && combined.is_some() && !is_combined {
+    } else if mode == AudioMode::Combined
+        && combined.is_some()
+        && !is_combined
+        && !track.is_companion()
+    {
+        // A companion file is not inside the combined stream, so it stays
+        // audible in Combined mode.
         Some(("INDIVIDUAL ONLY".to_owned(), MUTED))
     } else if !track.enabled {
         Some((

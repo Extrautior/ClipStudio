@@ -34,6 +34,8 @@ Screenshots use generated test patterns, not real recordings.
 - H.264, HEVC and AV1 output with High / Balanced / Smaller File quality tiers and HDR-to-SDR tone mapping.
 - FFprobe validation of duration, codecs, dimensions, frame rate and streams before an export is marked complete; outputs are written atomically.
 - Durable upload queue with checkpoints, retry, pause/resume and readiness checks.
+- Separate microphone tracks from AMD Adrenalin ("Separate Microphone Track") are attached automatically as a **Microphone** track, kept in sync through trims, splits, moves and speed changes, and included in preview, exports and uploads.
+- Saved projects: edits are remembered per recording, listed in **Projects**, and marked **Edited** in the library.
 - Optional global hotkeys for open, latest clip and quick share, plus new-recording notifications.
 - Automatic updates with a signed manifest.
 
@@ -41,12 +43,14 @@ Screenshots use generated test patterns, not real recordings.
 
 Clip Studio supports four encoding backends: NVIDIA NVENC, AMD AMF, Intel Quick Sync, and a software fallback (libx264, libx265, libsvtav1). Availability is never inferred from an encoder name in `ffmpeg -encoders`. On first use Clip Studio runs a real one-frame encode and validates the output with FFprobe, then caches the result against the GPU/driver fingerprint and the exact FFmpeg build.
 
-**Verification status (1.0.0):**
+**Verification status (1.0.1):**
 
-- **NVIDIA NVENC** and the **software** encoders are exercised by the project's test evidence.
-- **AMD AMF** is implemented but has **not** been verified on physical AMD hardware.
+- **AMD AMF** is verified on a physical AMD Radeon RX 9070 (Adrenalin driver 32.0.32029.2010): H.264, HEVC and AV1 hardware encoding at 1080p and 1440p, 30 and 60 fps, with exact frame counts, matching audio/video duration and Video Codec Engine activity during the encode. Preview uses D3D11VA hardware decoding for H.264, HEVC and AV1. 10-bit HDR output on AMF uses constant-QP rate control (AMF does not support 10-bit QVBR) and HEVC Main 10 signalling; AMF H.264 is 8-bit only, so HDR exports fall back to another encoder.
+- **NVIDIA NVENC** and the **software** encoders are exercised by the project's test evidence from 1.0.0; their arguments are unchanged.
 - **Intel Quick Sync** is implemented but has **not** been verified on physical Intel hardware.
 - AV1 NVENC requires newer NVIDIA hardware than the test system used; it was not exercised there.
+
+The capability cache is re-probed automatically when the GPU, driver or FFmpeg build changes.
 
 If a hardware backend is unavailable, Clip Studio falls back to software when you allow it, and the export UI shows the encoder that is actually in use.
 
@@ -63,7 +67,7 @@ If you do not run Fireshare, leave the server blank and use local export only.
 
 ## Installation
 
-Download `NoiseToggleClipStudio-1.0.0-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
+Download `NoiseToggleClipStudio-1.0.1-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
 
 ```text
 %LOCALAPPDATA%\Programs\NoiseToggle Clip Studio
@@ -91,6 +95,21 @@ The Windows binaries are not Authenticode-signed. Windows SmartScreen may show a
 
 Add one or more recording folders in **Settings**. Clip Studio scans them, keeps thumbnails and metadata, and watches for new files. Use search, filters and favorites to find a clip.
 
+- Removing a folder in **Settings** hides recordings that belong only to that folder. No file is ever deleted, and adding the folder again restores them with their favorites and details. A temporarily disconnected drive is never cleaned up automatically.
+- **Remove…** on a recording offers two separate choices: **Remove from library** (hides it; files and saved edits are kept, and it does not come back on the next scan) and **Delete from disk** (moves the video, and optionally its identified microphone file, to the Recycle Bin after confirmation). Removed recordings can be restored from the library menu with **Show removed recordings…**.
+- **Rename…** changes only the name shown in Clip Studio unless you tick **Also rename the file on disk**. A physical rename keeps the extension, never overwrites, renames a matching microphone file with it, and updates saved projects.
+- **Reveal in Explorer** opens the folder with the recording selected.
+
+### AMD Adrenalin separate microphone
+
+When Adrenalin's **Separate Microphone Track** is enabled, each clip is saved as a video plus a separate `.m4a` microphone file. Clip Studio matches the microphone to its video automatically (same name in the same folder; a `_mic`-style suffix is accepted only when timing and duration also agree) whether the video comes from the library, the file picker or drag-and-drop. The `.m4a` never appears as its own recording. If more than one file could match, nothing is guessed; use **Associate microphone file…** in the audio inspector. The microphone gets its own track with volume, mute, solo, pan, waveform, removal and restore, and stays aligned with its video segment. It is included in preview and in regular, Quick Trim and original-quality exports. **Upload original** asks whether to upload the untouched video only (microphone not included) or a combined copy with the microphone mixed in.
+
+AMD documents the feature but not its exact filenames; the matching rules were built from the Adrenalin software itself and community tooling, and tested with generated recordings. Please report a clip that is not matched.
+
+### Projects
+
+Edits are saved automatically per recording in `%LOCALAPPDATA%\NoiseToggle\ClipStudio\studio.sqlite3` (table `drafts`), a fraction of a second after each change and when you close the app. They survive restarts, updates and reinstalls (uninstalling never removes this folder). **Projects** in the library sidebar lists recordings with real edits, with **Continue editing**, and keeps projects visible even when the recording was removed from the library or its file is missing. To back them up, close Clip Studio and copy `studio.sqlite3` together with any `studio.sqlite3-wal` and `studio.sqlite3-shm` files.
+
 ### Editor
 
 Select a recording to open it in the timeline. Drag the in/out handles to trim, and use split, delete, reorder and append to build the cut. The properties panel exposes crop, fit/fill, scale, rotation, speed, fades, text and blur for the selected segment. Audio tracks have their own gain, pan, mute and enable controls, and waveforms are drawn as they are cached.
@@ -101,7 +120,7 @@ Choose a preset or set width, height, frame rate, codec and quality. Clip Studio
 
 ### Uploads
 
-If a Fireshare server is configured, **Export & Share** adds the result to a durable upload queue. The Uploads view shows progress, retry, cancellation and the final share link.
+If a Fireshare server is configured, the export dialog offers **Save to disk**, **Save and share to Fireshare**, and **Share to Fireshare only**. Share only renders a temporary copy in Clip Studio's data folder, uploads it and deletes only that copy after the server confirms the upload; if the upload fails the copy is kept so **Retry** does not render again. Sharing switches to the Uploads tab, where each job shows its real stage (queued, rendering, preparing, uploading, server processing, completed, failed, cancelled), render progress, bytes actually sent, speed and remaining time. You can keep editing while jobs run. Completed share links stay available after a restart. **Clear completed** removes history entries only, and **Clean up retained exports** removes only temporary copies Clip Studio created.
 
 ### Settings
 

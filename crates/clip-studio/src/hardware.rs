@@ -18,9 +18,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::media_process::media_command;
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
-const PROBE_WIDTH: u32 = 160;
-const PROBE_HEIGHT: u32 = 96;
+// Bumped whenever probe arguments or invalidation rules change so a catalog
+// written by an older build (for example the NVIDIA-era cache left behind
+// after a GPU swap) is discarded and re-probed exactly once.
+const CACHE_SCHEMA_VERSION: u32 = 2;
+// AMD's AMF encoders reject tiny frames (160x96 fails with AMF_INVALID_ARG /
+// AMF_OUT_OF_RANGE for H.264, HEVC and AV1). A 640x360 one-frame probe stays
+// cheap while satisfying every encoder family's minimum size; all three AMF
+// encoders were verified at exactly 640x360 on RDNA4.
+const PROBE_WIDTH: u32 = 640;
+const PROBE_HEIGHT: u32 = 360;
 const PROCESS_OUTPUT_LIMIT: u64 = 256 * 1024;
 const ERROR_DETAIL_LIMIT: usize = 2_048;
 
@@ -516,6 +523,66 @@ fn quality_arguments(backend: Backend, codec: Codec, quality: Quality) -> Vec<St
     }
 }
 
+/// Returns the encoder argv to use for a 10-bit (HDR) render.
+///
+/// The catalog always probes the 8-bit path. AMD's AMF runtime rejects QVBR
+/// rate control for 10-bit input (`AMF_NOT_SUPPORTED`, verified on RDNA4 with
+/// driver 32.0.32029.2010), so HDR needs a constant-QP command instead.
+/// AMF H.264 is 8-bit only; callers must surface that as an error rather than
+/// silently writing an SDR file. Every other backend keeps the exact arguments
+/// it was probed and selected with.
+pub fn ten_bit_encoder_arguments(selected: &SelectedEncoder) -> Result<Vec<String>> {
+    match selected.backend {
+        Backend::Amf => {
+            ensure!(
+                selected.codec != Codec::H264,
+                "AMD AMF H.264 cannot encode 10-bit HDR; choose HEVC, AV1, or a software encoder"
+            );
+            Ok(amf_ten_bit_arguments(selected.codec, selected.quality))
+        }
+        _ => Ok(selected.arguments.clone()),
+    }
+}
+
+fn amf_ten_bit_arguments(codec: Codec, quality: Quality) -> Vec<String> {
+    // Higher tiers get lower QP, matching the intent of the 8-bit quality
+    // levels without relying on an unsupported 10-bit QVBR path.
+    let (qp_i, qp_p) = match quality {
+        Quality::High => ("20", "22"),
+        Quality::Balanced => ("26", "28"),
+        Quality::SmallerFile => ("32", "34"),
+    };
+    let preset = match quality {
+        Quality::High => "quality",
+        Quality::Balanced => "balanced",
+        Quality::SmallerFile => "speed",
+    };
+    let mut arguments = vec![
+        vec![
+            "-c:v".to_owned(),
+            Backend::Amf.encoder_name(codec).to_owned(),
+        ],
+        vec!["-quality".to_owned(), preset.to_owned()],
+        vec![
+            "-rc".to_owned(),
+            "cqp".to_owned(),
+            "-qp_i".to_owned(),
+            qp_i.to_owned(),
+            "-qp_p".to_owned(),
+            qp_p.to_owned(),
+        ],
+    ];
+    if codec == Codec::Hevc {
+        // Without an explicit Main10 profile the AMF encoder writes 10-bit
+        // samples under a Main profile header; D3D11VA then refuses to decode
+        // the stream (verified on RDNA4). `-profile:v` avoids the ambiguity
+        // warning when an audio stream is also configured.
+        arguments.push(vec!["-profile:v".to_owned(), "main10".to_owned()]);
+    }
+    arguments.push(vec!["-pix_fmt".to_owned(), "yuv420p10le".to_owned()]);
+    arguments.concat()
+}
+
 /// Configured probe/cache client used by the application and export planner.
 #[derive(Clone, Debug)]
 pub struct EncoderProbe {
@@ -535,7 +602,11 @@ impl EncoderProbe {
             ffmpeg: ffmpeg.into(),
             ffprobe: ffprobe.into(),
             cache_path: cache_path.into(),
-            timeout: Duration::from_secs(10),
+            // A one-frame probe is normally well under a second, but the first
+            // AMF session after a driver update or resume can take several
+            // seconds to initialise. Ten seconds proved tight enough to abort
+            // the whole catalog on a slow first launch.
+            timeout: Duration::from_secs(20),
         }
     }
 
@@ -589,10 +660,23 @@ impl EncoderProbe {
         let hardware = self.driver_fingerprint(cancel)?;
         let listed = self.list_encoder_names(cancel)?;
         let mut checks = Vec::with_capacity(Backend::ALL.len() * Codec::ALL.len());
+        // A single encoder whose smoke test cannot finish (a slow AMF session,
+        // an antivirus stall) must not discard the results for every other
+        // encoder, and must not leave an outdated cache in place: the catalog
+        // is still usable this session, but a transient result is not cached so
+        // the next launch probes again.
+        let mut transient = false;
         for backend in Backend::ALL {
             for codec in Codec::ALL {
                 check_cancel(cancel)?;
-                checks.push(self.test_encoder(backend, codec, &listed, &hardware, cancel)?);
+                checks.push(self.test_encoder(
+                    backend,
+                    codec,
+                    &listed,
+                    &hardware,
+                    cancel,
+                    &mut transient,
+                )?);
             }
         }
         let catalog = EncoderCatalog {
@@ -603,7 +687,9 @@ impl EncoderProbe {
             probed_at_unix_secs: unix_timestamp(),
             source: CatalogSource::Probe,
         };
-        self.write_cache(&catalog)?;
+        if !transient {
+            self.write_cache(&catalog)?;
+        }
         Ok(catalog)
     }
 
@@ -746,6 +832,7 @@ impl EncoderProbe {
         listed: &HashSet<String>,
         hardware: &DriverFingerprint,
         cancel: &AtomicBool,
+        transient: &mut bool,
     ) -> Result<EncoderCheck> {
         let encoder = backend.encoder_name(codec);
         if !listed.contains(encoder) {
@@ -780,34 +867,48 @@ impl EncoderProbe {
         ]);
         command.args(encoder_arguments(backend, codec, Quality::Balanced, None));
         command.args(["-an", "-f", "mp4"]).arg(&output_path);
-        let encoded = run_bounded(command, self.timeout, cancel)?;
+        let encoded = match run_bounded(command, self.timeout, cancel) {
+            Ok(output) => output,
+            Err(error) if is_cancelled(&error) => return Err(error),
+            Err(error) => {
+                *transient = true;
+                return Ok(contained_probe_failure(
+                    backend,
+                    codec,
+                    encoder,
+                    hardware,
+                    format!("Encoder smoke test did not finish: {error:#}"),
+                ));
+            }
+        };
         if !encoded.status.success() || !output_path.is_file() {
-            let vendor_present = hardware.vendor_present(backend);
-            let status = if backend.is_hardware() && !vendor_present {
-                EncoderStatus::UnverifiedNoHardware
-            } else {
-                EncoderStatus::Unavailable
-            };
-            let vendor_note = if backend.is_hardware() && !vendor_present {
-                format!(
-                    "; no {} adapter was discovered, so this vendor path remains unverified",
-                    backend.display_name()
-                )
-            } else {
-                String::new()
-            };
-            return Ok(EncoderCheck {
+            return Ok(contained_probe_failure(
                 backend,
                 codec,
-                encoder: encoder.to_owned(),
-                status,
-                detail: Some(format!("{}{}", output_tail(&encoded), vendor_note)),
-                ffprobe_verified: false,
-            });
+                encoder,
+                hardware,
+                output_tail(&encoded),
+            ));
         }
 
         check_cancel(cancel)?;
-        let probe = self.run_ffprobe(&output_path, cancel)?;
+        let probe = match self.run_ffprobe(&output_path, cancel) {
+            Ok(probe) => probe,
+            Err(error) if is_cancelled(&error) => return Err(error),
+            Err(error) => {
+                *transient = true;
+                return Ok(EncoderCheck {
+                    backend,
+                    codec,
+                    encoder: encoder.to_owned(),
+                    status: EncoderStatus::FailedValidation,
+                    detail: Some(format!(
+                        "FFprobe could not validate the probe output: {error:#}"
+                    )),
+                    ffprobe_verified: false,
+                });
+            }
+        };
         if !probe.status.success() {
             return Ok(EncoderCheck {
                 backend,
@@ -896,7 +997,15 @@ impl EncoderProbe {
             Ok(cache) => cache,
             Err(_) => return Ok(None),
         };
-        if cache.schema_version != CACHE_SCHEMA_VERSION || &cache.hardware != hardware {
+        // The fingerprint already contains the full ordered GPU set (name,
+        // driver version and PnP id) plus the FFmpeg build, so replacing a GPU
+        // or updating a driver invalidates the catalog. A catalog recorded
+        // while GPU discovery itself was failing cannot prove which adapter it
+        // belongs to, so it is never trusted.
+        if cache.schema_version != CACHE_SCHEMA_VERSION
+            || cache.hardware.discovery_error.is_some()
+            || &cache.hardware != hardware
+        {
             return Ok(None);
         }
         Ok(Some(EncoderCatalog {
@@ -1060,6 +1169,40 @@ fn read_bounded(path: &Path) -> Vec<u8> {
     bytes
 }
 
+/// Builds the status for an encoder whose smoke test could not complete. The
+/// vendor-presence distinction matches the normal failure path so an absent
+/// adapter is still reported as explicitly unverified rather than broken.
+fn contained_probe_failure(
+    backend: Backend,
+    codec: Codec,
+    encoder: &str,
+    hardware: &DriverFingerprint,
+    detail: String,
+) -> EncoderCheck {
+    let vendor_present = hardware.vendor_present(backend);
+    let status = if backend.is_hardware() && !vendor_present {
+        EncoderStatus::UnverifiedNoHardware
+    } else {
+        EncoderStatus::Unavailable
+    };
+    let vendor_note = if backend.is_hardware() && !vendor_present {
+        format!(
+            "; no {} adapter was discovered, so this vendor path remains unverified",
+            backend.display_name()
+        )
+    } else {
+        String::new()
+    };
+    EncoderCheck {
+        backend,
+        codec,
+        encoder: encoder.to_owned(),
+        status,
+        detail: Some(format!("{detail}{vendor_note}")),
+        ffprobe_verified: false,
+    }
+}
+
 fn output_tail(output: &BoundedOutput) -> String {
     let mut text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if text.is_empty() {
@@ -1155,6 +1298,230 @@ mod tests {
         assert!(!amf.iter().any(|part| part == "-gpu"));
     }
 
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn selected(backend: Backend, codec: Codec, quality: Quality) -> SelectedEncoder {
+        SelectedEncoder {
+            ffmpeg: PathBuf::from("media/ffmpeg.exe"),
+            encoder: backend.encoder_name(codec).to_owned(),
+            backend,
+            codec,
+            quality,
+            gpu: None,
+            arguments: encoder_arguments(backend, codec, quality, None),
+            hardware_verified: backend.is_hardware(),
+            used_software_fallback: false,
+            notice: None,
+        }
+    }
+
+    #[test]
+    fn hardware_and_software_arguments_are_unchanged() {
+        // These exact argv lists are the contract for every non-AMF backend.
+        // They must not drift when AMF fixes are added.
+        assert_eq!(
+            encoder_arguments(Backend::Nvenc, Codec::H264, Quality::High, None),
+            strings(&[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p6",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                "20",
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+        );
+        assert_eq!(
+            encoder_arguments(Backend::Nvenc, Codec::Av1, Quality::High, Some(0)),
+            strings(&[
+                "-c:v",
+                "av1_nvenc",
+                "-gpu",
+                "0",
+                "-preset",
+                "p6",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-cq",
+                "26",
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+        );
+        assert_eq!(
+            encoder_arguments(Backend::Qsv, Codec::Hevc, Quality::Balanced, Some(1)),
+            strings(&[
+                "-qsv_device",
+                "1",
+                "-c:v",
+                "hevc_qsv",
+                "-preset",
+                "medium",
+                "-global_quality",
+                "24",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+        );
+        assert_eq!(
+            encoder_arguments(Backend::Software, Codec::Av1, Quality::SmallerFile, None),
+            strings(&[
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "12",
+                "-crf",
+                "42",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+        );
+        assert_eq!(
+            encoder_arguments(Backend::Amf, Codec::Hevc, Quality::Balanced, None),
+            strings(&[
+                "-c:v",
+                "hevc_amf",
+                "-quality",
+                "balanced",
+                "-rc",
+                "qvbr",
+                "-qvbr_quality_level",
+                "26",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+        );
+    }
+
+    #[test]
+    fn ten_bit_amf_uses_supported_constant_qp() -> Result<()> {
+        for codec in [Codec::Hevc, Codec::Av1] {
+            for (quality, qp_i, qp_p) in [
+                (Quality::High, "20", "22"),
+                (Quality::Balanced, "26", "28"),
+                (Quality::SmallerFile, "32", "34"),
+            ] {
+                let arguments = ten_bit_encoder_arguments(&selected(Backend::Amf, codec, quality))?;
+                assert!(
+                    arguments.windows(2).any(|pair| pair == ["-rc", "cqp"]),
+                    "{codec:?} {quality:?}: {arguments:?}"
+                );
+                assert!(
+                    !arguments.iter().any(|part| part == "qvbr"),
+                    "{arguments:?}"
+                );
+                assert!(
+                    arguments.windows(2).any(|pair| pair == ["-qp_i", qp_i]),
+                    "{arguments:?}"
+                );
+                assert!(
+                    arguments.windows(2).any(|pair| pair == ["-qp_p", qp_p]),
+                    "{arguments:?}"
+                );
+                assert!(
+                    arguments
+                        .windows(2)
+                        .any(|pair| pair == ["-pix_fmt", "yuv420p10le"]),
+                    "{arguments:?}"
+                );
+                // HEVC must declare Main10 or hardware decoders reject the
+                // stream; AV1 signals bit depth under its single Main profile.
+                assert_eq!(
+                    arguments
+                        .windows(2)
+                        .any(|pair| pair == ["-profile:v", "main10"]),
+                    codec == Codec::Hevc,
+                    "{codec:?}: {arguments:?}"
+                );
+            }
+        }
+
+        let error = ten_bit_encoder_arguments(&selected(Backend::Amf, Codec::H264, Quality::High))
+            .expect_err("AMF H.264 cannot encode 10-bit");
+        assert!(error.to_string().contains("10-bit"));
+
+        // Non-AMF backends keep the exact catalog arguments.
+        let nvenc = selected(Backend::Nvenc, Codec::Hevc, Quality::High);
+        assert_eq!(ten_bit_encoder_arguments(&nvenc)?, nvenc.arguments.clone());
+        let software = selected(Backend::Software, Codec::Av1, Quality::Balanced);
+        assert_eq!(
+            ten_bit_encoder_arguments(&software)?,
+            software.arguments.clone()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn software_fallback_covers_every_codec_when_amf_is_unusable() -> Result<()> {
+        for codec in Codec::ALL {
+            for hardware_status in [
+                EncoderStatus::Unavailable,
+                EncoderStatus::UnverifiedNoHardware,
+            ] {
+                let catalog = catalog(vec![
+                    check(Backend::Amf, codec, hardware_status),
+                    check(Backend::Software, codec, EncoderStatus::Verified),
+                ]);
+                let picked = catalog.select(codec, Quality::Balanced, &EncoderPolicy::default())?;
+                assert_eq!(picked.backend, Backend::Software);
+                assert_eq!(picked.encoder, Backend::Software.encoder_name(codec));
+                assert!(picked.used_software_fallback);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_dimensions_are_amf_compatible() {
+        // 160x96 was rejected by every AMF encoder; this exact size is verified
+        // on RDNA4 for H.264, HEVC and AV1.
+        assert_eq!((PROBE_WIDTH, PROBE_HEIGHT), (640, 360));
+    }
+
+    #[test]
+    fn transient_probe_failures_are_reported_not_fatal() {
+        let error = anyhow::anyhow!("encoder probe timed out after 20 seconds");
+        let mut amd = hardware();
+        amd.gpus[0].name = "AMD Radeon RX 9070".to_owned();
+        amd.gpus[0].compatibility = "Advanced Micro Devices, Inc.".to_owned();
+        amd.gpus[0].pnp_device_id = "PCI\\VEN_1002&DEV_7550".to_owned();
+        let check = contained_probe_failure(
+            Backend::Amf,
+            Codec::Hevc,
+            "hevc_amf",
+            &amd,
+            error.to_string(),
+        );
+        assert_eq!(check.status, EncoderStatus::Unavailable);
+        assert!(check.detail.unwrap_or_default().contains("timed out"));
+        assert!(!check.ffprobe_verified);
+
+        let mut nvidia_only = hardware();
+        nvidia_only.gpus[0].name = "NVIDIA GeForce RTX 3060 Ti".to_owned();
+        nvidia_only.gpus[0].pnp_device_id = "PCI\\VEN_10DE&DEV_2489".to_owned();
+        let check = contained_probe_failure(
+            Backend::Amf,
+            Codec::Hevc,
+            "hevc_amf",
+            &nvidia_only,
+            "timed out".to_owned(),
+        );
+        assert_eq!(check.status, EncoderStatus::UnverifiedNoHardware);
+    }
+
     #[test]
     fn automatic_selection_honors_preference_and_explicit_fallback() -> Result<()> {
         let preferred_catalog = catalog(vec![
@@ -1242,6 +1609,60 @@ mod tests {
         let mut changed_tool = original;
         changed_tool.ffmpeg_binary_stamp = "9:10".to_owned();
         assert!(probe.load_cache(&changed_tool)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_set_and_failed_discovery_invalidate_cache() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let cache_path = folder.path().join("hardware.json");
+        let probe = EncoderProbe::new("ffmpeg.exe", "ffprobe.exe", &cache_path);
+        let original = hardware();
+        let cached = catalog(vec![check(
+            Backend::Software,
+            Codec::H264,
+            EncoderStatus::Verified,
+        )]);
+        probe.write_cache(&EncoderCatalog {
+            hardware: original.clone(),
+            ..cached
+        })?;
+        assert!(probe.load_cache(&original)?.is_some());
+
+        // Replacing the adapter is a different name, PnP id and driver, and
+        // each of those alone must invalidate the catalog.
+        let mut renamed = original.clone();
+        renamed.gpus[0].name = "AMD Radeon RX 9070".to_owned();
+        assert!(probe.load_cache(&renamed)?.is_none());
+
+        let mut different_pnp = original.clone();
+        different_pnp.gpus[0].pnp_device_id = "PCI\\VEN_1002&DEV_7550".to_owned();
+        assert!(probe.load_cache(&different_pnp)?.is_none());
+
+        let mut added_adapter = original.clone();
+        added_adapter.gpus.push(GpuIdentity {
+            name: "AMD Radeon(TM) Graphics".to_owned(),
+            driver_version: "32.0.32029.2010".to_owned(),
+            pnp_device_id: "PCI\\VEN_1002&DEV_164E".to_owned(),
+            compatibility: "Advanced Micro Devices, Inc.".to_owned(),
+        });
+        assert!(probe.load_cache(&added_adapter)?.is_none());
+
+        // A catalog written while discovery was failing cannot identify its
+        // adapter and must never be reused, even if the error text matches.
+        let mut failed_discovery = original.clone();
+        failed_discovery.gpus.clear();
+        failed_discovery.discovery_error = Some("GPU discovery failed: timeout".to_owned());
+        let cached = catalog(vec![check(
+            Backend::Software,
+            Codec::H264,
+            EncoderStatus::Verified,
+        )]);
+        probe.write_cache(&EncoderCatalog {
+            hardware: failed_discovery.clone(),
+            ..cached
+        })?;
+        assert!(probe.load_cache(&failed_discovery)?.is_none());
         Ok(())
     }
 
@@ -1344,6 +1765,26 @@ mod tests {
             assert_eq!(selected.ffmpeg, PathBuf::from(&ffmpeg));
         }
 
+        let rx_9070 = first
+            .hardware
+            .gpus
+            .iter()
+            .any(|gpu| gpu.name.contains("Radeon RX 9070"));
+        if rx_9070 {
+            // Verified physically on RDNA4 (Radeon RX 9070, driver
+            // 32.0.32029.2010): H.264, HEVC and AV1 AMF all encode from the
+            // shipped gyan FFmpeg build through the driver-provided amfrt64.dll.
+            for codec in Codec::ALL {
+                assert_eq!(
+                    first.status(Backend::Amf, codec),
+                    Some(EncoderStatus::Verified),
+                    "AMD AMF {} probe failed: {:?}",
+                    codec.display_name(),
+                    first.check(Backend::Amf, codec)
+                );
+            }
+        }
+
         for backend in [Backend::Amf, Backend::Qsv] {
             if !first.hardware.vendor_present(backend) {
                 for codec in Codec::ALL {
@@ -1357,6 +1798,65 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Proves on real hardware that a catalog left behind by a previous GPU is
+    /// rejected and replaced, even when the FFmpeg build is identical.
+    /// `NOISETOGGLE_FFMPEG=<ffmpeg> NOISETOGGLE_FFPROBE=<ffprobe>` and
+    /// `--ignored staged_stale_gpu_cache_is_reprobed`.
+    #[test]
+    #[ignore = "requires a staged FFmpeg/FFprobe pair and access to the current GPU"]
+    fn staged_stale_gpu_cache_is_reprobed() -> Result<()> {
+        use std::env;
+
+        let ffmpeg: PathBuf = env::var_os("NOISETOGGLE_FFMPEG")
+            .context("set NOISETOGGLE_FFMPEG to the staged ffmpeg executable")?
+            .into();
+        let ffprobe: PathBuf = env::var_os("NOISETOGGLE_FFPROBE")
+            .context("set NOISETOGGLE_FFPROBE to the staged ffprobe executable")?
+            .into();
+        let folder = tempfile::tempdir()?;
+        let cache_path = folder.path().join("encoder-capabilities.json");
+        let probe =
+            EncoderProbe::new(&ffmpeg, &ffprobe, &cache_path).with_timeout(Duration::from_secs(20));
+        let cancel = AtomicBool::new(false);
+
+        // Same FFmpeg build, different adapter: the only difference from the
+        // machine's real fingerprint is the GPU set, so acceptance would mean
+        // the cache key ignores the adapter.
+        let mut stale = probe.driver_fingerprint(&cancel)?;
+        stale.gpus = vec![GpuIdentity {
+            name: "NVIDIA GeForce RTX 3060 Ti".to_owned(),
+            driver_version: "32.0.16.2114".to_owned(),
+            pnp_device_id: "PCI\\VEN_10DE&DEV_2489&SUBSYS_88291043&REV_A1\\4&2BA2BF07&0&0008"
+                .to_owned(),
+            compatibility: "NVIDIA".to_owned(),
+        }];
+        probe.write_cache(&EncoderCatalog {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: ffprobe.clone(),
+            hardware: stale.clone(),
+            checks: vec![check(Backend::Nvenc, Codec::H264, EncoderStatus::Verified)],
+            probed_at_unix_secs: 1,
+            source: CatalogSource::Probe,
+        })?;
+
+        let fresh = probe.load_or_probe(&cancel)?;
+        assert_eq!(
+            fresh.source,
+            CatalogSource::Probe,
+            "a cache for another GPU must be re-probed"
+        );
+        assert_ne!(fresh.hardware.gpus, stale.gpus);
+        assert!(
+            !fresh.hardware.gpus.is_empty(),
+            "the live fingerprint should discover the installed adapter"
+        );
+        // The successful probe replaced the stale file.
+        let reloaded = probe.load_or_probe(&cancel)?;
+        assert_eq!(reloaded.source, CatalogSource::Cache);
+        assert_eq!(reloaded.hardware, fresh.hardware);
         Ok(())
     }
 }

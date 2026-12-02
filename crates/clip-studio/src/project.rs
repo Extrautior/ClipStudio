@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::companion_audio::{COMPANION_TRACK_ID_BASE, CompanionAudio, CompanionOrigin};
+
 pub const MILLISECONDS_PER_SECOND: u64 = 1_000;
 pub const DEFAULT_SPEED: f64 = 1.0;
 /// Clip playback multipliers offered as one-click presets. These are exact
@@ -372,6 +374,61 @@ impl Segment {
         resolve_audio_mode(self.audio_mode, self.combined_audio_track_id())
     }
 
+    /// The companion (separate-file) audio settings of this segment, when it
+    /// has one. There is at most one per segment; `upsert_companion` enforces
+    /// that.
+    pub fn companion_track(&self) -> Option<&AudioTrackSettings> {
+        self.audio_tracks.iter().find(|track| track.is_companion())
+    }
+
+    /// Mutable companion settings, for mix edits that must not disturb the
+    /// embedded streams.
+    pub fn companion_track_mut(&mut self) -> Option<&mut AudioTrackSettings> {
+        self.audio_tracks
+            .iter_mut()
+            .find(|track| track.is_companion())
+    }
+
+    /// True when `track_id` addresses this segment's companion file.
+    pub fn is_companion_track(&self, track_id: u32) -> bool {
+        self.audio_tracks
+            .iter()
+            .any(|track| track.track_id == track_id && track.is_companion())
+    }
+
+    /// Companion metadata for `track_id`, when it is this segment's companion.
+    pub fn companion_audio_for_track(&self, track_id: u32) -> Option<&CompanionAudio> {
+        self.audio_tracks
+            .iter()
+            .find(|track| track.track_id == track_id)
+            .and_then(|track| track.companion.as_ref())
+    }
+
+    /// Maps a segment source timestamp to the companion file's own timestamp.
+    ///
+    /// The recorder may start the companion file at a different instant than
+    /// the video, so `companion_source = segment_source - offset_ms`. Returns
+    /// `None` when the companion is missing, when the moment precedes its
+    /// first sample (positive offset: the video leads), or when it lies past
+    /// the companion's end. `None` means "no audio for this moment", which is
+    /// exactly how preview and export must treat it.
+    ///
+    /// This is the contract consumed by the preview and export mixers: a
+    /// companion source is decoded from `track.companion.path` (first audio
+    /// stream) at this timestamp.
+    pub fn companion_source_time_ms(&self, track_id: u32, segment_source_ms: u64) -> Option<u64> {
+        let companion = self.companion_audio_for_track(track_id)?;
+        let shifted = i64::try_from(segment_source_ms).ok()? - companion.offset_ms;
+        if shifted < 0 {
+            return None;
+        }
+        let shifted = shifted as u64;
+        if companion.duration_ms > 0 && shifted >= companion.duration_ms {
+            return None;
+        }
+        Some(shifted)
+    }
+
     /// Makes a component-track edit effective; see
     /// [`switch_to_individual_for_stem_control`].
     pub fn switch_to_individual_for_stem_control(
@@ -468,6 +525,18 @@ pub struct AudioTrackSettings {
     /// independent of `enabled` (selection/availability) and `muted`.
     #[serde(default)]
     pub removed: bool,
+    /// Set when this track is not an embedded stream of the segment's video
+    /// but a separate recording-owned file (for example an AMD Adrenalin
+    /// microphone file). `track_id` is then >= `COMPANION_TRACK_ID_BASE`.
+    /// Source time for this track = segment source time - `offset_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<crate::companion_audio::CompanionAudio>,
+    /// Runtime observation, never serialized: the companion file named above
+    /// was missing when the project was loaded. The track keeps its place and
+    /// its mix so a restored file simply works again, but it is silent while
+    /// missing and the UI marks it.
+    #[serde(skip)]
+    pub companion_unavailable: bool,
 }
 
 impl Default for AudioTrackSettings {
@@ -480,11 +549,19 @@ impl Default for AudioTrackSettings {
             muted: false,
             enabled: true,
             removed: false,
+            companion: None,
+            companion_unavailable: false,
         }
     }
 }
 
 impl AudioTrackSettings {
+    /// True when this track plays a separate recording-owned file rather than
+    /// an embedded stream of the segment's video.
+    pub fn is_companion(&self) -> bool {
+        self.companion.is_some()
+    }
+
     fn validate(&self, context: &str) -> Result<()> {
         ensure!(
             self.gain.is_finite() && self.gain >= 0.0,
@@ -494,6 +571,18 @@ impl AudioTrackSettings {
             self.pan.is_finite() && (-1.0..=1.0).contains(&self.pan),
             "{context} pan must be between -1.0 and 1.0"
         );
+        if self.is_companion() {
+            ensure!(
+                self.track_id >= COMPANION_TRACK_ID_BASE,
+                "{context} companion track id must be >= {COMPANION_TRACK_ID_BASE}"
+            );
+            ensure!(
+                self.companion
+                    .as_ref()
+                    .is_some_and(|companion| !companion.path.as_os_str().is_empty()),
+                "{context} companion has an empty path"
+            );
+        }
         Ok(())
     }
 }
@@ -505,6 +594,160 @@ pub enum AudioRemovalScope {
     ThisClip,
     /// Every segment that shares the addressed segment's source path.
     WholeProject,
+}
+
+/// Ensures `segment` carries exactly one companion track matching `companion`.
+///
+/// The track is kept last among the segment's sources (so it reads like any
+/// other embedded-audio row), its user mix settings are preserved, and any
+/// duplicate companion tracks are dropped. Returns true when a track was
+/// added, replaced or had its stored identity refreshed, so callers know to
+/// autosave. Re-running it with unchanged metadata is a no-op, which is what
+/// makes reopening a draft idempotent.
+pub fn upsert_companion(segment: &mut Segment, mut companion: CompanionAudio) -> bool {
+    let mut changed = false;
+    // A user's manual choice for the same file stays manual even when automatic
+    // detection refreshes its identity.
+    if companion.origin != CompanionOrigin::Manual
+        && segment.companion_track().is_some_and(|track| {
+            track.companion.as_ref().is_some_and(|existing| {
+                existing.path == companion.path && existing.origin == CompanionOrigin::Manual
+            })
+        })
+    {
+        companion.origin = CompanionOrigin::Manual;
+    }
+    // Keep the track that already points at this file; otherwise reuse whatever
+    // companion the segment had (a replaced file / manual choice).
+    let keep = segment
+        .audio_tracks
+        .iter()
+        .position(|track| {
+            track
+                .companion
+                .as_ref()
+                .is_some_and(|existing| existing.path == companion.path)
+        })
+        .or_else(|| {
+            segment
+                .audio_tracks
+                .iter()
+                .position(AudioTrackSettings::is_companion)
+        });
+    let mut existing = keep.map(|index| segment.audio_tracks.remove(index));
+    // Deduplicate: a draft (or a buggy import) may already hold two companion
+    // tracks. Exactly one may survive.
+    let before_len = segment.audio_tracks.len();
+    segment.audio_tracks.retain(|track| !track.is_companion());
+    changed |= segment.audio_tracks.len() != before_len;
+
+    let mut track = existing.take().unwrap_or_else(|| AudioTrackSettings {
+        track_id: COMPANION_TRACK_ID_BASE,
+        name: companion.kind.label().to_owned(),
+        ..AudioTrackSettings::default()
+    });
+    if track.track_id < COMPANION_TRACK_ID_BASE {
+        track.track_id = COMPANION_TRACK_ID_BASE;
+        changed = true;
+    }
+    if track.name.trim().is_empty() {
+        track.name = companion.kind.label().to_owned();
+        changed = true;
+    }
+    if track.companion.as_ref() != Some(&companion) {
+        track.companion = Some(companion);
+        changed = true;
+    }
+    track.companion_unavailable = false;
+    segment.audio_tracks.push(track);
+    changed
+}
+
+/// Applies a recording's known companion to a segment unless the user chose a
+/// different file manually. This never removes an association: a draft keeps
+/// its companion when the recording reports none.
+pub fn reconcile_companion(segment: &mut Segment, companion: CompanionAudio) -> bool {
+    if let Some(existing) = segment.companion_track()
+        && let Some(current) = &existing.companion
+        && current.path != companion.path
+        && current.origin == CompanionOrigin::Manual
+    {
+        return false;
+    }
+    upsert_companion(segment, companion)
+}
+
+/// Applies a recording's known companion to every segment that uses
+/// `source_path` (the primary recording plus every trimmed/split copy of it).
+///
+/// Keeps a user's manual choice. Returns true when a segment changed, so the
+/// caller can persist the healed draft.
+pub fn reconcile_recording_companion(
+    project: &mut Project,
+    source_path: &Path,
+    companion: Option<CompanionAudio>,
+) -> bool {
+    let Some(companion) = companion else {
+        return false;
+    };
+    let mut changed = false;
+    for segment in project
+        .segments
+        .iter_mut()
+        .filter(|segment| segment.path == source_path)
+    {
+        changed |= reconcile_companion(segment, companion.clone());
+    }
+    changed
+}
+
+/// Removes every companion track from `segment` (manual "Remove microphone
+/// file"). Returns true when one was present.
+pub fn remove_companion(segment: &mut Segment) -> bool {
+    let before = segment.audio_tracks.len();
+    segment.audio_tracks.retain(|track| !track.is_companion());
+    before != segment.audio_tracks.len()
+}
+
+/// Re-reads the on-disk identity of every companion file in `project`.
+///
+/// The association is kept when a file is missing: the track is marked
+/// unavailable (and silenced by the mixer + marked in the UI) so restoring the
+/// file needs no re-association. A replaced file only updates its cache
+/// identity. Returns true when a stored size/mtime changed, which is what
+/// invalidates waveform/derived keys; availability itself is runtime-only and
+/// never dirty.
+pub fn refresh_companions(project: &mut Project) -> bool {
+    let mut changed = false;
+    for segment in &mut project.segments {
+        for track in &mut segment.audio_tracks {
+            let Some(companion) = track.companion.as_mut() else {
+                continue;
+            };
+            match std::fs::metadata(&companion.path) {
+                Ok(meta) if meta.is_file() => {
+                    let size = meta.len();
+                    let modified_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|delta| i64::try_from(delta.as_nanos()).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    if companion.file_size != size {
+                        companion.file_size = size;
+                        changed = true;
+                    }
+                    if companion.modified_ns != modified_ns {
+                        companion.modified_ns = modified_ns;
+                        changed = true;
+                    }
+                    track.companion_unavailable = false;
+                }
+                _ => track.companion_unavailable = true,
+            }
+        }
+    }
+    changed
 }
 
 /// Which end of an [`AudioClip`] a trim moves.
@@ -690,6 +933,14 @@ impl SegmentSolo {
 
 /// One audible source of a segment, after applying routing, removal, mute,
 /// solo and gain.
+///
+/// Companion sources (separate recording-owned files, `track_id >=
+/// COMPANION_TRACK_ID_BASE`) are reported with their own `track_id` in BOTH
+/// routing modes, because they are not part of the embedded combined stream.
+/// A caller decodes such a source from
+/// `segment.companion_audio_for_track(source.track_id).path` (first audio
+/// stream) and converts segment source time with
+/// [`Segment::companion_source_time_ms`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectiveAudioSource {
     pub track_id: u32,
@@ -704,7 +955,8 @@ pub struct EffectiveAudioSource {
 /// and `muted`/`enabled`, then solo:
 ///
 /// - Individual mode mixes the separate stems and ignores the combined stream.
-/// - Combined mode uses only the combined stream.
+/// - Combined mode uses only the combined stream, plus every companion file
+///   (which is not inside that stream and must therefore sound in both modes).
 /// - When anything is soloed, only soloed sources sound. A segment track solo
 ///   wins for this segment; a lane solo silences segments that have no soloed
 ///   track.
@@ -721,6 +973,10 @@ pub fn effective_segment_sources(
 
     let included = |track: &AudioTrackSettings| -> bool {
         if track.removed || track.muted || !track.enabled {
+            return false;
+        }
+        // A missing companion file keeps its place but cannot be decoded.
+        if track.is_companion() && track.companion_unavailable {
             return false;
         }
         if let Some(soloed) = solo.segment_track {
@@ -751,6 +1007,21 @@ pub fn effective_segment_sources(
                     gain: track.gain,
                     pan: track.pan,
                 });
+            }
+            // Companion files are separate sources, not part of the embedded
+            // combined stream, so they join Combined routing as well.
+            for track in segment
+                .audio_tracks
+                .iter()
+                .filter(|track| track.is_companion())
+            {
+                if included(track) {
+                    sources.push(EffectiveAudioSource {
+                        track_id: track.track_id,
+                        gain: track.gain,
+                        pan: track.pan,
+                    });
+                }
             }
         }
         AudioMode::Individual => {
@@ -839,16 +1110,17 @@ pub fn is_combined_audio_label(name: &str) -> bool {
 /// one separate source; a lone labelled stream is just that stream, not a mix
 /// with stems to compare against.
 pub fn combined_audio_track_id(tracks: &[AudioTrackSettings]) -> Option<u32> {
-    let mut complete = tracks
-        .iter()
-        .filter(|track| is_combined_audio_label(&track.name));
+    // A companion file is a separate source, not an embedded stream: it never
+    // participates in combined-mix detection and never turns a lone labelled
+    // stream into a "combined mix with stems".
+    let embedded = || tracks.iter().filter(|track| !track.is_companion());
+    let mut complete = embedded().filter(|track| is_combined_audio_label(&track.name));
     let master = complete.next()?;
     if complete.next().is_some() {
         return None;
     }
-    let has_other_source = tracks
-        .iter()
-        .any(|track| track.track_id != master.track_id && !track.name.trim().is_empty());
+    let has_other_source =
+        embedded().any(|track| track.track_id != master.track_id && !track.name.trim().is_empty());
     has_other_source.then_some(master.track_id)
 }
 
@@ -872,6 +1144,22 @@ pub fn switch_to_individual_for_stem_control(
     let combined = combined_audio_track_id(tracks);
     if combined == Some(track_id) {
         return false;
+    }
+    // Companion files sound in both routing modes, so editing one never has to
+    // switch the clip to Individual. Only its own enabled flag changes here.
+    if tracks
+        .iter()
+        .any(|track| track.track_id == track_id && track.is_companion())
+    {
+        let mut changed = false;
+        if let Some(track) = tracks.iter_mut().find(|track| track.track_id == track_id)
+            && include_touched
+            && !track.enabled
+        {
+            track.enabled = true;
+            changed = true;
+        }
+        return changed;
     }
     let mode = resolve_audio_mode(*audio_mode, combined);
     let switched = mode == AudioMode::Combined && combined.is_some();
@@ -2666,6 +2954,12 @@ impl Project {
         segment: &mut Segment,
         removed_track_id: u32,
     ) -> bool {
+        // A companion file is not part of the combined stream, so removing it
+        // never requires leaving Combined routing; the embedded mix stays
+        // exactly as it was.
+        if segment.is_companion_track(removed_track_id) {
+            return false;
+        }
         if segment.resolved_audio_mode() != AudioMode::Combined {
             return false;
         }
@@ -3184,6 +3478,43 @@ impl Project {
         })
     }
 
+    /// Associates, replaces or (with `None`) removes the companion microphone
+    /// file on every segment that uses `source_path`. One history step.
+    ///
+    /// This is the manual counterpart to automatic detection: the user picked
+    /// the file, so it wins over any existing choice and is stored on each
+    /// segment (and therefore in the draft). `companion.origin` should be set
+    /// to [`CompanionOrigin::Manual`] by the caller.
+    pub fn set_companion_for_source(
+        &mut self,
+        source_path: &Path,
+        companion: Option<CompanionAudio>,
+    ) -> Result<()> {
+        ensure!(
+            self.segments
+                .iter()
+                .any(|segment| segment.path == source_path),
+            "no timeline segment uses {}",
+            source_path.display()
+        );
+        let mut candidate = self.segments.clone();
+        let mut changed = false;
+        for segment in candidate
+            .iter_mut()
+            .filter(|segment| segment.path == source_path)
+        {
+            match &companion {
+                Some(companion) => changed |= upsert_companion(segment, companion.clone()),
+                None => changed |= remove_companion(segment),
+            }
+        }
+        if changed {
+            self.record_history();
+            self.segments = candidate;
+        }
+        Ok(())
+    }
+
     /// Converts a segment's embedded audio track into an independent clip.
     ///
     /// The clip copies the segment's path, source range, speed and timeline
@@ -3198,19 +3529,72 @@ impl Project {
             .find(|track| track.track_id == track_id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("segment {segment} has no audio track {track_id}"))?;
-        let timeline_start = self
+        let base_timeline_start = self
             .timeline_map()
             .spans
             .iter()
             .find(|span| span.segment_index == segment)
             .map(|span| span.timeline_start_ms)
             .ok_or_else(|| anyhow::anyhow!("segment {segment} has no timeline span"))?;
-        let end = timeline_start.saturating_add(segment_data.timeline_duration_ms());
         let lane_name = if track.name.trim().is_empty() {
             audio_clip_name(&segment_data.path)
         } else {
             track.name.clone()
         };
+
+        // A companion file is its own source: the clip reads that file's first
+        // audio stream at a range shifted by the recorder's offset, and any
+        // leading silence becomes a later timeline position.
+        let (
+            path,
+            stream_index,
+            timeline_start,
+            source_start_ms,
+            source_end_ms,
+            source_duration_ms,
+        ) = if let Some(companion) = track.companion.as_ref() {
+            ensure!(
+                !track.companion_unavailable,
+                "the microphone file for this clip is missing"
+            );
+            let seg_start = i64::try_from(segment_data.start_ms).unwrap_or(i64::MAX);
+            let seg_end = i64::try_from(segment_data.end_ms).unwrap_or(i64::MAX);
+            let source_start = (seg_start - companion.offset_ms).max(0) as u64;
+            let source_end = (seg_end - companion.offset_ms).max(0) as u64;
+            let source_end = if companion.duration_ms > 0 {
+                source_end.min(companion.duration_ms)
+            } else {
+                source_end
+            };
+            ensure!(
+                source_end > source_start,
+                "the microphone file has no audio inside this clip"
+            );
+            let leading_ms = (companion.offset_ms - seg_start).max(0) as u64;
+            let shifted_start = base_timeline_start.saturating_add(checked_round(
+                leading_ms as f64 / segment_data.effective_speed(),
+            ));
+            (
+                companion.path.clone(),
+                None,
+                shifted_start,
+                source_start,
+                source_end,
+                companion.duration_ms.max(source_end),
+            )
+        } else {
+            (
+                segment_data.path.clone(),
+                Some(track_id),
+                base_timeline_start,
+                segment_data.start_ms,
+                segment_data.end_ms,
+                segment_data.source_duration_ms.max(segment_data.end_ms),
+            )
+        };
+        let source_span = source_end_ms.saturating_sub(source_start_ms);
+        let clip_duration = checked_round(source_span as f64 / segment_data.effective_speed());
+        let end = timeline_start.saturating_add(clip_duration);
 
         let (lane_id, create_lane) =
             if let Some(id) = self.free_lane_named(&lane_name, timeline_start, end) {
@@ -3225,12 +3609,12 @@ impl Project {
         let clip = AudioClip {
             id,
             lane_id,
-            path: segment_data.path.clone(),
-            stream_index: Some(track_id),
+            path,
+            stream_index,
             timeline_start_ms: timeline_start,
-            source_start_ms: segment_data.start_ms,
-            source_end_ms: segment_data.end_ms,
-            source_duration_ms: segment_data.source_duration_ms.max(segment_data.end_ms),
+            source_start_ms,
+            source_end_ms,
+            source_duration_ms,
             speed: segment_data.effective_speed(),
             gain: track.gain,
             muted: track.muted,
@@ -3286,12 +3670,37 @@ impl Project {
             let Some(span) = map.spans.iter().find(|span| span.segment_index == index) else {
                 continue;
             };
-            let aligned = clip.path == segment.path
-                && clip.stream_index == Some(origin.track_id)
-                && clip.timeline_start_ms == span.timeline_start_ms
-                && clip.source_start_ms == segment.start_ms
-                && clip.source_end_ms == segment.end_ms
-                && (clip.effective_speed() - segment.effective_speed()).abs() <= 1e-6;
+            let aligned =
+                if let Some(companion) = segment.companion_audio_for_track(origin.track_id) {
+                    // Companion clips name the microphone file, not the video, and
+                    // their range is shifted by the recorder's offset.
+                    let seg_start = i64::try_from(segment.start_ms).unwrap_or(i64::MAX);
+                    let seg_end = i64::try_from(segment.end_ms).unwrap_or(i64::MAX);
+                    let source_start = (seg_start - companion.offset_ms).max(0) as u64;
+                    let source_end = (seg_end - companion.offset_ms).max(0) as u64;
+                    let source_end = if companion.duration_ms > 0 {
+                        source_end.min(companion.duration_ms)
+                    } else {
+                        source_end
+                    };
+                    let leading_ms = (companion.offset_ms - seg_start).max(0) as u64;
+                    let expected_start = span.timeline_start_ms.saturating_add(checked_round(
+                        leading_ms as f64 / segment.effective_speed(),
+                    ));
+                    clip.path == companion.path
+                        && clip.stream_index.is_none()
+                        && clip.timeline_start_ms == expected_start
+                        && clip.source_start_ms == source_start
+                        && clip.source_end_ms == source_end
+                        && (clip.effective_speed() - segment.effective_speed()).abs() <= 1e-6
+                } else {
+                    clip.path == segment.path
+                        && clip.stream_index == Some(origin.track_id)
+                        && clip.timeline_start_ms == span.timeline_start_ms
+                        && clip.source_start_ms == segment.start_ms
+                        && clip.source_end_ms == segment.end_ms
+                        && (clip.effective_speed() - segment.effective_speed()).abs() <= 1e-6
+                };
             if aligned {
                 return Some(index);
             }
@@ -4085,6 +4494,17 @@ mod tests {
 
     fn path(name: &str) -> PathBuf {
         PathBuf::from(format!("fixtures/{name}.mp4"))
+    }
+
+    fn companion_file(name: &str, offset_ms: i64, duration_ms: u64) -> CompanionAudio {
+        CompanionAudio {
+            path: PathBuf::from(format!("fixtures/{name}.m4a")),
+            offset_ms,
+            duration_ms,
+            file_size: 1,
+            modified_ns: 1,
+            ..CompanionAudio::default()
+        }
     }
 
     #[test]
@@ -5358,6 +5778,7 @@ mod tests {
                         muted: false,
                         enabled: true,
                         removed: false,
+                        ..AudioTrackSettings::default()
                     },
                     AudioTrackSettings {
                         track_id: 1,
@@ -5367,6 +5788,7 @@ mod tests {
                         muted: true,
                         enabled: true,
                         removed: false,
+                        ..AudioTrackSettings::default()
                     },
                 ],
             )
@@ -6939,5 +7361,333 @@ mod tests {
         };
         assert!(effective_clip_gain(&other, &solo_lanes).is_none());
         assert!(effective_clip_gain_with_solo(&other, &lanes, true).is_none());
+    }
+
+    // ---- Companion (recording-owned microphone) audio ------------------
+
+    #[test]
+    fn companion_track_follows_split_trim_and_speed_with_offsets() {
+        let mut project = Project::new(path("clip"), 4_000);
+        project.segments[0].audio_tracks =
+            vec![audio_settings(0, "All Audio"), audio_settings(1, "Game")];
+        let companion = companion_file("clip", 250, 4_000);
+        assert!(upsert_companion(
+            &mut project.segments[0],
+            companion.clone()
+        ));
+        // Re-running with the same metadata is a no-op, so reopening a draft
+        // never dirties it.
+        assert!(!upsert_companion(&mut project.segments[0], companion));
+        let track = project.segments[0].companion_track().unwrap();
+        assert_eq!(track.track_id, COMPANION_TRACK_ID_BASE);
+        assert_eq!(track.name, "Microphone");
+
+        project.split_at_timeline_ms(2_000).unwrap();
+        assert_eq!(project.segments.len(), 2);
+        for segment in &project.segments {
+            let stored = segment
+                .companion_audio_for_track(COMPANION_TRACK_ID_BASE)
+                .unwrap();
+            assert_eq!(stored.path, companion_file("clip", 0, 0).path);
+            assert_eq!(stored.offset_ms, 250, "split keeps the recorder offset");
+        }
+        // Source time = segment source time - offset; before the microphone's
+        // first sample there is no audio.
+        assert_eq!(
+            project.segments[0].companion_source_time_ms(COMPANION_TRACK_ID_BASE, 1_000),
+            Some(750)
+        );
+        assert_eq!(
+            project.segments[0].companion_source_time_ms(COMPANION_TRACK_ID_BASE, 100),
+            None
+        );
+
+        project.trim_segment(0, 500, 2_000, false).unwrap();
+        assert_eq!(
+            project.segments[0]
+                .companion_track()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .offset_ms,
+            250,
+            "trimming keeps the recorder offset"
+        );
+
+        project.set_segment_speed(0, 2.0).unwrap();
+        assert_eq!(
+            project.segments[0]
+                .companion_track()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .offset_ms,
+            250,
+            "changing speed never moves the recorder offset"
+        );
+    }
+
+    #[test]
+    fn companion_dedupes_and_old_drafts_still_load() {
+        // A project written before companion support has no `companion` keys.
+        let mut old = Project::new(path("clip"), 1_000);
+        old.segments[0].audio_tracks = vec![audio_settings(0, "All Audio")];
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("companion"));
+        let restored: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, old);
+        assert!(restored.segments[0].companion_track().is_none());
+
+        // A draft that already holds two companion tracks is reduced to one.
+        let mut segment = Segment::full(path("clip"), 1_000);
+        segment.audio_tracks = vec![
+            AudioTrackSettings {
+                track_id: COMPANION_TRACK_ID_BASE,
+                name: "Microphone".to_owned(),
+                companion: Some(companion_file("clip", 0, 1_000)),
+                ..AudioTrackSettings::default()
+            },
+            AudioTrackSettings {
+                track_id: COMPANION_TRACK_ID_BASE + 1,
+                name: "Microphone".to_owned(),
+                companion: Some(companion_file("clip", 0, 1_000)),
+                ..AudioTrackSettings::default()
+            },
+        ];
+        assert!(upsert_companion(
+            &mut segment,
+            companion_file("clip", 0, 1_000)
+        ));
+        assert_eq!(
+            segment
+                .audio_tracks
+                .iter()
+                .filter(|track| track.is_companion())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn companion_sounds_in_combined_and_individual_modes() {
+        let companion_track = AudioTrackSettings {
+            track_id: COMPANION_TRACK_ID_BASE,
+            name: "Microphone".to_owned(),
+            companion: Some(companion_file("clip", 0, 1_000)),
+            ..AudioTrackSettings::default()
+        };
+        let mut segment = Segment::full(path("clip"), 1_000);
+        segment.audio_tracks = vec![
+            AudioTrackSettings {
+                track_id: 10,
+                name: "All Audio".to_owned(),
+                ..AudioTrackSettings::default()
+            },
+            AudioTrackSettings {
+                track_id: 11,
+                name: "Game".to_owned(),
+                ..AudioTrackSettings::default()
+            },
+            companion_track,
+        ];
+
+        let combined = effective_segment_sources(&segment, SegmentSolo::default());
+        assert_eq!(
+            combined
+                .iter()
+                .map(|source| source.track_id)
+                .collect::<Vec<_>>(),
+            vec![10, COMPANION_TRACK_ID_BASE],
+            "combined routing must still carry the microphone"
+        );
+
+        segment.audio_mode = Some(AudioMode::Individual);
+        let individual = effective_segment_sources(&segment, SegmentSolo::default());
+        assert_eq!(
+            individual
+                .iter()
+                .map(|source| source.track_id)
+                .collect::<Vec<_>>(),
+            vec![11, COMPANION_TRACK_ID_BASE]
+        );
+
+        // A missing file keeps the row but never sounds, even when soloed.
+        segment.companion_track_mut().unwrap().companion_unavailable = true;
+        assert!(
+            effective_segment_sources(
+                &segment,
+                SegmentSolo {
+                    segment_track: Some(COMPANION_TRACK_ID_BASE),
+                    any_lane_soloed: false,
+                },
+            )
+            .is_empty()
+        );
+        segment.companion_track_mut().unwrap().companion_unavailable = false;
+
+        // Solo the microphone: it is the only audible source in Combined mode.
+        segment.audio_mode = Some(AudioMode::Combined);
+        let solo = effective_segment_sources(
+            &segment,
+            SegmentSolo {
+                segment_track: Some(COMPANION_TRACK_ID_BASE),
+                any_lane_soloed: false,
+            },
+        );
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].track_id, COMPANION_TRACK_ID_BASE);
+
+        // Soloing the combined stream keeps only the embedded mix.
+        let combined_solo = effective_segment_sources(
+            &segment,
+            SegmentSolo {
+                segment_track: Some(10),
+                any_lane_soloed: false,
+            },
+        );
+        assert_eq!(
+            combined_solo
+                .iter()
+                .map(|source| source.track_id)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+    }
+
+    #[test]
+    fn unlinking_the_companion_creates_a_shifted_independent_clip() {
+        let mut project = Project::new(path("clip"), 4_000);
+        project.segments[0].audio_tracks = vec![
+            AudioTrackSettings {
+                track_id: 0,
+                name: "All Audio".to_owned(),
+                ..AudioTrackSettings::default()
+            },
+            AudioTrackSettings {
+                track_id: 1,
+                name: "Game".to_owned(),
+                ..AudioTrackSettings::default()
+            },
+        ];
+        let companion = companion_file("clip", 250, 4_000);
+        upsert_companion(&mut project.segments[0], companion.clone());
+
+        let id = project.unlink_audio(0, COMPANION_TRACK_ID_BASE).unwrap();
+        let clip = project
+            .audio_clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .unwrap();
+        assert_eq!(clip.path, companion.path);
+        assert!(clip.stream_index.is_none());
+        assert_eq!(
+            clip.timeline_start_ms, 250,
+            "leading silence shifts the clip"
+        );
+        assert_eq!(clip.source_start_ms, 0);
+        assert_eq!(clip.source_end_ms, 3_750);
+        assert!(project.segments[0].companion_track().unwrap().removed);
+        assert!(
+            project.can_relink_audio(id),
+            "an unmoved companion clip stays relinkable"
+        );
+
+        project.relink_audio_clip(id).unwrap();
+        assert!(project.audio_clips.is_empty());
+        assert!(!project.segments[0].companion_track().unwrap().removed);
+    }
+
+    #[test]
+    fn two_recordings_keep_their_own_microphone() {
+        let mut project = Project::new(path("a"), 1_000);
+        project.append(path("b"), 1_000).unwrap();
+        upsert_companion(&mut project.segments[0], companion_file("a", 0, 1_000));
+        upsert_companion(&mut project.segments[1], companion_file("b", 0, 1_000));
+        assert_eq!(
+            project.segments[0]
+                .companion_track()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .path,
+            PathBuf::from("fixtures/a.m4a")
+        );
+        assert_eq!(
+            project.segments[1]
+                .companion_track()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .path,
+            PathBuf::from("fixtures/b.m4a")
+        );
+    }
+
+    #[test]
+    fn combined_detection_ignores_the_companion_and_removal_keeps_combined() {
+        let mut tracks = vec![
+            audio_settings(0, "All Audio"),
+            AudioTrackSettings {
+                track_id: COMPANION_TRACK_ID_BASE,
+                name: "Microphone".to_owned(),
+                companion: Some(companion_file("clip", 0, 0)),
+                ..AudioTrackSettings::default()
+            },
+        ];
+        // A lone labelled embedded stream plus a microphone file is still not a
+        // combined mix with separate stems.
+        assert_eq!(combined_audio_track_id(&tracks), None);
+        tracks.push(audio_settings(1, "Game"));
+        assert_eq!(combined_audio_track_id(&tracks), Some(0));
+
+        let mut project = Project::new(path("clip"), 1_000);
+        project.segments[0].audio_tracks = tracks;
+        project
+            .remove_audio_source(0, COMPANION_TRACK_ID_BASE, AudioRemovalScope::ThisClip)
+            .unwrap();
+        assert_eq!(
+            project.segments[0].resolved_audio_mode(),
+            AudioMode::Combined,
+            "removing the microphone must not reroute the embedded mix"
+        );
+        assert!(project.segments[0].companion_track().unwrap().removed);
+    }
+
+    #[test]
+    fn refresh_marks_a_missing_companion_unavailable_without_losing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let audio = temp.path().join("clip.m4a");
+        std::fs::write(&audio, b"audio").unwrap();
+        let mut project = Project::new(path("clip"), 1_000);
+        let companion = crate::companion_audio::probe_companion(&audio, None).unwrap();
+        upsert_companion(&mut project.segments[0], companion);
+        assert!(!refresh_companions(&mut project));
+        assert!(
+            !project.segments[0]
+                .companion_track()
+                .unwrap()
+                .companion_unavailable
+        );
+
+        std::fs::remove_file(&audio).unwrap();
+        assert!(!refresh_companions(&mut project));
+        let track = project.segments[0].companion_track().unwrap();
+        assert!(track.companion_unavailable);
+        assert!(track.companion.is_some(), "the association is retained");
+        assert!(
+            effective_segment_sources(
+                &project.segments[0],
+                SegmentSolo {
+                    segment_track: Some(COMPANION_TRACK_ID_BASE),
+                    any_lane_soloed: false,
+                },
+            )
+            .is_empty(),
+            "a missing microphone is silently silent"
+        );
     }
 }

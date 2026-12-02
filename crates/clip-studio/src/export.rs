@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::companion_audio::{COMPANION_TRACK_ID_BASE, CompanionAudio};
 use crate::hardware::{Backend, Codec, Quality, SelectedEncoder, encoder_arguments};
 use crate::library::{self, MediaInfo};
 use crate::project::{
-    AudioClip, BlurRegion, EffectiveAudioSource, FitMode, Project, Segment, SegmentSolo,
-    TextOverlay, effective_clip_gain, effective_segment_sources,
+    AudioClip, AudioTrackSettings, BlurRegion, EffectiveAudioSource, FitMode, Project, Segment,
+    SegmentSolo, TextOverlay, effective_clip_gain, effective_segment_sources,
 };
 use crate::text_render;
 
@@ -745,6 +746,7 @@ pub fn export_prepared(
     let project = &prepared.project;
     let shape = resolve_output_shape(project, &prepared.sources, settings)?;
     validate_source_intervals(project, &prepared.sources)?;
+    validate_companion_files(project)?;
     validate_destination(&settings.destination, project)?;
     validate_output_extension(&settings.destination, settings.container)?;
 
@@ -798,15 +800,30 @@ pub fn export_prepared(
             }
             Some(_) => {}
             None => {
-                match stream_copy_keyframed(
-                    project,
-                    settings,
-                    executables,
-                    &shape,
-                    cancel,
-                    progress,
-                    warnings.clone(),
-                ) {
+                // A companion microphone cannot ride a pure stream copy, but
+                // the video can still be copied: only audio is re-encoded.
+                let copied = if project_has_companion_tracks(project) {
+                    stream_copy_keyframed_audio_mix(
+                        prepared,
+                        settings,
+                        executables,
+                        &shape,
+                        cancel,
+                        progress,
+                        warnings.clone(),
+                    )
+                } else {
+                    stream_copy_keyframed(
+                        project,
+                        settings,
+                        executables,
+                        &shape,
+                        cancel,
+                        progress,
+                        warnings.clone(),
+                    )
+                };
+                match copied {
                     Ok(mut copied) => {
                         copied.warnings.push(
                             "Video and audio were stream-copied at verified keyframes; the cuts are keyframe-accurate rather than frame-accurate."
@@ -834,6 +851,206 @@ pub fn export_prepared(
         progress,
         warnings,
     )
+}
+
+/// A ready-to-run FFmpeg job that republishes an original recording with its
+/// separate microphone file.
+#[derive(Clone, Debug)]
+pub struct CombinedOriginalJob {
+    /// Final output file.
+    pub destination: PathBuf,
+    /// Stream-copied video input.
+    pub video: PathBuf,
+    /// Companion microphone input.
+    pub companion: PathBuf,
+    /// Complete FFmpeg argument list (the executable is supplied separately).
+    pub arguments: Vec<String>,
+}
+
+impl CombinedOriginalJob {
+    /// Appends this job's arguments to `command`.
+    pub fn apply(&self, command: &mut Command) {
+        command.args(&self.arguments);
+    }
+
+    /// Runs FFmpeg synchronously and returns the output path.
+    pub fn run(&self, ffmpeg: &Path) -> Result<PathBuf> {
+        let mut command = media_command(ffmpeg);
+        self.apply(&mut command);
+        let output = command
+            .output()
+            .context("Run FFmpeg original + microphone job")?;
+        ensure!(
+            output.status.success(),
+            "FFmpeg could not create {}: {}",
+            self.destination.display(),
+            output_tail(&output.stderr)
+        );
+        Ok(self.destination.clone())
+    }
+}
+
+/// Builds the "upload original with microphone" job for an unedited recording.
+///
+/// Video is stream-copied. Audio layout, in output order:
+/// 1. `All audio` (default): embedded desktop audio mixed with the companion
+///    microphone into one AAC track.
+/// 2. `Microphone`: the companion as its own AAC track.
+/// 3. Every original embedded audio track, copied untouched after it.
+///
+/// A single AAC track cannot also keep the embedded tracks separate, so the
+/// mix exists beside them and is marked as the default. Only the first embedded
+/// audio stream joins the mix; use [`combined_original_job_with_streams`] when
+/// the recording carries several desktop streams that must all be included.
+pub fn combined_original_job(
+    video: &Path,
+    companion: &CompanionAudio,
+    out: &Path,
+) -> Result<CombinedOriginalJob> {
+    combined_original_job_with_streams(video, companion, out, &[0])
+}
+
+/// [`combined_original_job`] with an explicit list of embedded audio stream
+/// ordinals (0-based, `ffprobe` order) that are summed into `All audio`.
+pub fn combined_original_job_with_streams(
+    video: &Path,
+    companion: &CompanionAudio,
+    out: &Path,
+    embedded_streams: &[u32],
+) -> Result<CombinedOriginalJob> {
+    ensure!(video.is_file(), "video does not exist: {}", video.display());
+    ensure!(
+        companion.path.is_file(),
+        "companion audio does not exist: {}",
+        companion.path.display()
+    );
+    ensure!(
+        out.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")),
+        "the combined original job writes MP4"
+    );
+    let parent = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure!(
+        parent.is_dir(),
+        "the output directory does not exist: {}",
+        parent.display()
+    );
+
+    // Sum every requested desktop stream, then the microphone, without amix's
+    // default -6 dB normalisation. The mix length follows the longer input;
+    // the video stream still defines playback length.
+    //
+    // The companion's first sample sits `offset_ms` from the video's first
+    // frame: a positive offset delays it, a negative one skips its head.
+    let mut mic_filters = vec![
+        "aresample=48000".to_owned(),
+        "aformat=channel_layouts=stereo".to_owned(),
+    ];
+    if companion.offset_ms > 0 {
+        mic_filters.push(format!("adelay={}:all=1", companion.offset_ms));
+    } else if companion.offset_ms < 0 {
+        mic_filters.push(format!(
+            "atrim=start={:.9}",
+            (-companion.offset_ms) as f64 / 1_000.0
+        ));
+        mic_filters.push("asetpts=PTS-STARTPTS".to_owned());
+    }
+    let mic_chain = format!("[1:a:0]{}[mic]", mic_filters.join(","));
+
+    let mut graph = Vec::new();
+    if embedded_streams.is_empty() {
+        // No embedded audio at all: the microphone is the whole program.
+        graph.push(format!(
+            "[1:a:0]{},alimiter=limit=0.95:level=false:latency=1[mix]",
+            mic_filters.join(",")
+        ));
+    } else {
+        let mut labels = String::new();
+        for ordinal in embedded_streams {
+            labels.push_str(&format!("[0:a:{ordinal}]"));
+        }
+        if embedded_streams.len() == 1 {
+            graph.push(format!(
+                "{labels}aresample=48000,aformat=channel_layouts=stereo[desk]"
+            ));
+        } else {
+            graph.push(format!(
+                "{labels}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,aresample=48000,aformat=channel_layouts=stereo[desk]",
+                embedded_streams.len()
+            ));
+        }
+        graph.push(mic_chain);
+        graph.push(
+            "[desk][mic]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=false:latency=1[mix]"
+                .to_owned(),
+        );
+    }
+
+    let video_path = std::path::absolute(video).unwrap_or_else(|_| video.to_path_buf());
+    let companion_path =
+        std::path::absolute(&companion.path).unwrap_or_else(|_| companion.path.clone());
+    let arguments = vec![
+        "-hide_banner".to_owned(),
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        video_path.to_string_lossy().into_owned(),
+        "-i".to_owned(),
+        companion_path.to_string_lossy().into_owned(),
+        "-filter_complex".to_owned(),
+        graph.join(";"),
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        "[mix]".to_owned(),
+        "-map".to_owned(),
+        "1:a:0".to_owned(),
+        "-map".to_owned(),
+        "0:a".to_owned(),
+        "-c:v".to_owned(),
+        "copy".to_owned(),
+        // Output audio stream 0 is the mix, stream 1 the separate microphone;
+        // every mapped original stream after them stays copied.
+        "-c:a".to_owned(),
+        "copy".to_owned(),
+        "-c:a:0".to_owned(),
+        "aac".to_owned(),
+        "-c:a:1".to_owned(),
+        "aac".to_owned(),
+        "-b:a:0".to_owned(),
+        "192k".to_owned(),
+        "-b:a:1".to_owned(),
+        "192k".to_owned(),
+        "-ar".to_owned(),
+        "48000".to_owned(),
+        "-ac".to_owned(),
+        "2".to_owned(),
+        "-metadata:s:a:0".to_owned(),
+        "title=All audio".to_owned(),
+        "-metadata:s:a:1".to_owned(),
+        "title=Microphone".to_owned(),
+        "-disposition:a".to_owned(),
+        "0".to_owned(),
+        "-disposition:a:0".to_owned(),
+        "default".to_owned(),
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
+        "-nostats".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        out.to_string_lossy().into_owned(),
+    ];
+
+    Ok(CombinedOriginalJob {
+        destination: out.to_path_buf(),
+        video: video.to_path_buf(),
+        companion: companion.path.clone(),
+        arguments,
+    })
 }
 
 /// Returns one lossless PNG frame rendered through the export filter graph.
@@ -1375,6 +1592,9 @@ fn can_use_original(
         || settings.cut_mode != CutMode::Auto
         || settings.container != OutputContainer::Mp4
         || project.segments.len() != 1
+        // The source file has no companion audio: reusing it would drop the
+        // separate microphone.
+        || project_has_companion_tracks(project)
     {
         return false;
     }
@@ -1500,13 +1720,21 @@ fn copy_edit_is_pristine(project: &Project, source: &MediaInfo) -> bool {
         && (project.master_gain - 1.0).abs() <= f64::EPSILON
         && {
             let segment = &project.segments[0];
+            // Companion tracks are not embedded streams and are mixed from
+            // their own inputs; only embedded settings participate in the
+            // pristine check.
+            let embedded = segment
+                .audio_tracks
+                .iter()
+                .filter(|track| track.companion.is_none())
+                .collect::<Vec<_>>();
             (segment.speed - 1.0).abs() <= f64::EPSILON
                 && segment.transform == crate::project::Transform::default()
                 && segment.filters == crate::project::VideoFilters::default()
-                && (segment.audio_tracks.is_empty()
-                    || (segment.audio_tracks.len() == source.audio_tracks.len()
+                && (embedded.is_empty()
+                    || (embedded.len() == source.audio_tracks.len()
                         && source.audio_tracks.iter().all(|source_track| {
-                            segment.audio_tracks.iter().any(|track| {
+                            embedded.iter().any(|track| {
                                 track.track_id == source_track.index
                                     && track.enabled
                                     && !track.muted
@@ -1607,7 +1835,7 @@ fn validate_destination_against_sources(
     project: &Project,
     reject_existing: bool,
 ) -> Result<()> {
-    let canonical_inputs = project
+    let mut canonical_inputs = project
         .segments
         .iter()
         .map(|segment| {
@@ -1617,6 +1845,16 @@ fn validate_destination_against_sources(
                 .with_context(|| format!("Resolve source {}", segment.path.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+    // Companion files are inputs too. A companion that no longer exists cannot
+    // alias the output, so only resolved paths are compared.
+    canonical_inputs.extend(project.segments.iter().flat_map(|segment| {
+        segment.audio_tracks.iter().filter_map(|track| {
+            track
+                .companion
+                .as_ref()
+                .and_then(|companion| companion.path.canonicalize().ok())
+        })
+    }));
 
     if destination.exists() {
         let canonical_destination = destination
@@ -1941,6 +2179,163 @@ fn stream_copy_keyframed(
     })
 }
 
+/// Keyframe stream copy that also mixes a separate companion microphone.
+///
+/// The video is still copied (`-c:v copy`), so this keeps the speed and quality
+/// of the plain keyframe path. Only the audio is re-encoded: the embedded
+/// sources and every audible companion are mixed into one AAC track exactly as
+/// the frame-accurate reencode would mix them. This path is only reachable for
+/// a single pristine, keyframe-aligned segment, so the input seek is the same
+/// one the copy uses and companion time is measured from it.
+fn stream_copy_keyframed_audio_mix(
+    prepared: &PreparedExport,
+    settings: &ExportSettings,
+    executables: ExportExecutables<'_>,
+    shape: &OutputShape,
+    cancel: &CancellationToken,
+    progress: &mut impl FnMut(ExportProgress),
+    warnings: Vec<String>,
+) -> Result<ExportOutcome> {
+    let project = &prepared.project;
+    validate_destination_against_sources(&settings.destination, project, true)?;
+    let segment = &project.segments[0];
+    let info = prepared
+        .sources
+        .get(&segment.path)
+        .context("Source metadata is missing for the keyframe audio mix")?;
+    let duration_ms = segment.timeline_duration_ms();
+    let duration_seconds = duration_ms as f64 / 1_000.0;
+
+    let timing = SegmentTiming {
+        first_frame_seconds: segment.start_ms as f64 / 1_000.0,
+        native_duration_seconds: None,
+        native_frames: None,
+    };
+    // The video input is seeked to `start_ms`, so graph time zero is that
+    // source position for every stream (embedded audio and companions alike).
+    let graph_start = segment.start_ms as f64 / 1_000.0;
+    let source_timing = SourceTiming {
+        video_start_seconds: graph_start,
+        audio_start_seconds: info
+            .audio_tracks
+            .iter()
+            .map(|track| (track.index, graph_start))
+            .collect(),
+    };
+    let solo = SegmentSolo {
+        segment_track: None,
+        any_lane_soloed: project.audio_lanes.iter().any(|lane| lane.solo),
+    };
+    let mut graph = audio_filters(
+        0,
+        segment,
+        info,
+        &source_timing,
+        timing,
+        duration_seconds,
+        solo,
+    )?;
+    let plan = companion_plan(prepared, 1);
+    graph.extend(plan.split_lines());
+    let companion_filters =
+        companion_segment_filters(&plan, 0, segment, timing, duration_seconds, solo);
+    let audio_label = if companion_filters.is_empty() {
+        "a0".to_owned()
+    } else {
+        graph.extend(companion_filters);
+        "ami0".to_owned()
+    };
+
+    let temporary = prepare_temporary_output(&settings.destination, settings.container)?;
+    let candidate = temporary
+        .path()
+        .join(format!("candidate.{}", settings.container.extension()));
+    let script = temporary.path().join("keyframe-audio-filters.txt");
+    fs::write(&script, graph.join(";\n")).context("Write keyframe audio filter graph")?;
+
+    let mut command = media_command(executables.ffmpeg);
+    command.current_dir(temporary.path());
+    command
+        .arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-y")
+        .arg("-ss")
+        .arg(seconds(segment.start_ms))
+        .arg("-t")
+        .arg(seconds(segment.source_duration_ms()))
+        .arg("-i")
+        .arg(&segment.path);
+    for path in &plan.inputs {
+        command.arg("-i").arg(path);
+    }
+    command
+        .arg("-filter_complex_script")
+        .arg(&script)
+        .args(["-map", "0:v:0", "-map"])
+        .arg(format!("[{audio_label}]"))
+        .args(["-c:v", "copy", "-c:a", "aac", "-b:a"])
+        .arg(format!("{}k", settings.audio_bitrate_kbps))
+        .args(["-ar", "48000", "-ac", "2"]);
+    if settings.container == OutputContainer::Mp4 {
+        command.args(["-movflags", "+faststart"]);
+    }
+    command
+        .args(["-progress", "pipe:1", "-nostats", "-loglevel", "error"])
+        .arg(&candidate);
+    run_ffmpeg_observed(
+        &mut command,
+        ExportStage::Copying,
+        duration_ms,
+        cancel,
+        progress,
+        "Copying video and mixing companion audio",
+    )?;
+    cancel.check()?;
+    report(
+        progress,
+        ExportStage::Validating,
+        duration_ms,
+        duration_ms,
+        "Validating copied output",
+    );
+    let validation = validate_candidate(
+        executables.ffmpeg,
+        executables.ffprobe,
+        &candidate,
+        shape,
+        duration_ms,
+        settings.container,
+        cancel,
+    )?;
+    cancel.check()?;
+    report(
+        progress,
+        ExportStage::Finalizing,
+        duration_ms,
+        duration_ms,
+        "Publishing output",
+    );
+    cancel.check()?;
+    publish_candidate(&candidate, &settings.destination, project)?;
+    report(
+        progress,
+        ExportStage::Complete,
+        duration_ms,
+        duration_ms,
+        "Export complete",
+    );
+    Ok(ExportOutcome {
+        output_path: settings.destination.clone(),
+        media_mode: ExportMediaMode::KeyframeStreamCopy,
+        accuracy: CutAccuracy::Keyframe,
+        encoder: None,
+        hardware_encoder: false,
+        used_software_fallback: false,
+        validation,
+        warnings,
+    })
+}
+
 fn reencode(
     prepared: &PreparedExport,
     settings: &ExportSettings,
@@ -1982,7 +2377,7 @@ fn reencode(
             build_filter_graph(prepared, settings, shape, temporary.path())?,
         )
         .context("Write FFmpeg filter graph")?;
-        let mut command = build_reencode_command(
+        let mut command = match build_reencode_command(
             prepared,
             settings,
             shape,
@@ -1990,7 +2385,17 @@ fn reencode(
             &script,
             &candidate,
             duration_seconds,
-        )?;
+        ) {
+            Ok(command) => command,
+            // An encoder that cannot be configured for this shape (AMF H.264
+            // with 10-bit HDR, AMD AV1 with an unaligned width) is an attempt
+            // failure: the verified fallback encoder must still run.
+            Err(error) => {
+                cancel.check()?;
+                last_error = Some(error);
+                continue;
+            }
+        };
         let label = if encoder.backend.is_hardware() {
             format!("Encoding with {}", encoder.encoder)
         } else {
@@ -2142,15 +2547,40 @@ fn build_reencode_command(
     }
     // Independent audio clips continue the input numbering used by
     // `audio_clip_filters` (`[segments.len()+k:a:stream]`).
-    for (clip, _) in audible_export_clips(project) {
+    let clip_inputs = audible_export_clips(project);
+    for (clip, _) in &clip_inputs {
         let path = std::path::absolute(&clip.path).unwrap_or_else(|_| clip.path.clone());
         command.arg("-i").arg(path);
     }
+    // Companion files follow the clip inputs. The same plan builds the filter
+    // graph, so `[N:a:0]` references line up.
+    let companions = companion_plan(prepared, project.segments.len() + clip_inputs.len());
+    for path in &companions.inputs {
+        command.arg("-i").arg(path);
+    }
+    // AMD AV1 codes widths that are not a multiple of 8 wider than requested,
+    // which the exact-dimension validator would reject after a full render.
+    // Failing here lets the verified fallback encoder run instead.
+    ensure!(
+        !(encoder.backend == Backend::Amf
+            && encoder.codec == Codec::Av1
+            && !shape.width.is_multiple_of(8)),
+        "AMD AV1 needs an output width that is a multiple of 8 (got {})",
+        shape.width
+    );
+    // HDR renders are 10-bit. AMD AMF has no 10-bit QVBR path and its H.264
+    // encoder is 8-bit only, so rebuild the video argv for the real depth;
+    // other backends keep their verified catalog arguments unchanged.
+    let video_arguments = if shape.hdr {
+        crate::hardware::ten_bit_encoder_arguments(encoder)?
+    } else {
+        encoder.arguments.clone()
+    };
     command
         .arg("-filter_complex_script")
         .arg(filter_script)
         .args(["-map", "[export_v]", "-map", "[export_a]"])
-        .args(&encoder.arguments);
+        .args(&video_arguments);
     if encoder.backend == Backend::Software {
         // Deterministic software output makes unchanged frames reproducible
         // across editing preview renders. Hardware encoders retain their own
@@ -2384,6 +2814,17 @@ fn build_filter_graph(
         any_lane_soloed: prepared.project.audio_lanes.iter().any(|lane| lane.solo),
     };
     let pieces = render_pieces(prepared, shape)?;
+    // Companion files follow the last independent-clip input, matching
+    // `build_reencode_command`.
+    let companion_base =
+        prepared.project.segments.len() + audible_export_clips(&prepared.project).len();
+    let companion_plan = companion_plan(prepared, companion_base);
+    graph.extend(companion_plan.split_lines());
+    // Audio label each rendered piece supplies to the concat: `[aN]` for the
+    // embedded mix, `[amiN]` when companions are folded into it.
+    let mut segment_audio = (0..prepared.project.segments.len())
+        .map(|index| format!("[a{index}]"))
+        .collect::<Vec<_>>();
     for (index, segment) in prepared.project.segments.iter().enumerate() {
         let info = prepared
             .sources
@@ -2416,6 +2857,18 @@ fn build_filter_graph(
             duration,
             segment_solo,
         )?);
+        let companion_filters = companion_segment_filters(
+            &companion_plan,
+            index,
+            segment,
+            prepared.segment_timing[index],
+            duration,
+            segment_solo,
+        );
+        if !companion_filters.is_empty() {
+            graph.extend(companion_filters);
+            segment_audio[index] = format!("[ami{index}]");
+        }
     }
 
     // Black and silent filler for every explicit gap, in timeline order.
@@ -2450,7 +2903,7 @@ fn build_filter_graph(
         .iter()
         .enumerate()
         .map(|(piece_index, piece)| match piece.segment_index {
-            Some(index) => format!("[v{index}][a{index}]"),
+            Some(index) => format!("[v{index}]{}", segment_audio[index]),
             None => format!("[gv{piece_index}][ga{piece_index}]"),
         })
         .collect::<String>();
@@ -2461,7 +2914,7 @@ fn build_filter_graph(
         ));
     } else {
         graph.push("[v0]null[joined_v]".to_owned());
-        graph.push("[a0]anull[joined_a]".to_owned());
+        graph.push(format!("{}anull[joined_a]", segment_audio[0]));
     }
 
     let mut current_video = "joined_v".to_owned();
@@ -2781,7 +3234,14 @@ fn audio_filters(
     duration: f64,
     solo: SegmentSolo,
 ) -> Result<Vec<String>> {
-    for configured in &segment.audio_tracks {
+    // Companion tracks are separate files, not embedded streams, and are built
+    // by `companion_segment_filters`; they must never be validated against (or
+    // read from) the video's stream list.
+    for configured in segment
+        .audio_tracks
+        .iter()
+        .filter(|track| track.companion.is_none() && !is_companion_track(track.track_id))
+    {
         ensure!(
             info.audio_tracks
                 .iter()
@@ -2810,10 +3270,17 @@ fn audio_filters(
     } else {
         effective_segment_sources(segment, solo)
     };
+    // A separate microphone replaces an embedded microphone stream: playing
+    // both would double every word. Desktop/stem tracks stay in the mix.
+    let companion_active = !export_companion_sources(segment, solo).is_empty();
     active.retain(|source| {
         info.audio_tracks
             .iter()
             .any(|track| track.index == source.track_id)
+            && !(companion_active
+                && segment.audio_tracks.iter().any(|track| {
+                    track.track_id == source.track_id && is_microphone_label(&track.name)
+                }))
     });
     if active.is_empty() {
         return Ok(vec![format!(
@@ -2916,6 +3383,347 @@ fn atempo_chain(speed: f64) -> String {
         .map(|value| format!("atempo={value:.8}"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// ------------------------------------------------------- companion audio
+//
+// A companion file (for example the microphone file a recorder writes beside
+// the video) is a separate FFmpeg input, not an embedded stream. Its source
+// interval for a segment covering `[start_ms, end_ms)` is
+// `[start_ms - offset_ms, end_ms - offset_ms)`; positions before zero and past
+// the file's end are silence. Playback speed is applied exactly like an
+// embedded stream (`atempo`), never by stretching to the video duration.
+
+/// One segment track fed by a shared companion file.
+#[derive(Clone, Debug)]
+struct CompanionConsumer {
+    segment_index: usize,
+    track_id: u32,
+    /// Position of the file in the export's companion input list.
+    input_position: usize,
+    /// FFmpeg input index (after segment and independent-clip inputs).
+    input_index: usize,
+    split_slot: usize,
+    split_count: usize,
+}
+
+/// Deduplicated companion inputs, in FFmpeg `-i` order.
+#[derive(Clone, Debug, Default)]
+struct CompanionPlan {
+    inputs: Vec<PathBuf>,
+    consumers: Vec<CompanionConsumer>,
+}
+
+impl CompanionPlan {
+    fn consumer(&self, segment_index: usize, track_id: u32) -> Option<&CompanionConsumer> {
+        self.consumers.iter().find(|consumer| {
+            consumer.segment_index == segment_index && consumer.track_id == track_id
+        })
+    }
+
+    /// The filtergraph input label for one branch. A file used by several
+    /// segments is split once so every branch keeps its own trim.
+    fn stream_label(&self, consumer: &CompanionConsumer) -> String {
+        if consumer.split_count <= 1 {
+            format!("{}:a:0", consumer.input_index)
+        } else {
+            format!("cp{}_{}", consumer.input_position, consumer.split_slot)
+        }
+    }
+
+    /// `asplit` lines for companion files that feed more than one branch.
+    fn split_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (position, _) in self.inputs.iter().enumerate() {
+            let consumers = self
+                .consumers
+                .iter()
+                .filter(|consumer| consumer.input_position == position)
+                .collect::<Vec<_>>();
+            if consumers.len() <= 1 {
+                continue;
+            }
+            let labels = consumers
+                .iter()
+                .map(|consumer| format!("[cp{}_{}]", position, consumer.split_slot))
+                .collect::<String>();
+            lines.push(format!(
+                "[{}:a:0]asplit={}{labels}",
+                consumers[0].input_index,
+                consumers.len()
+            ));
+        }
+        lines
+    }
+}
+
+/// Path used as the deduplication key and FFmpeg input. Resolution makes the
+/// graph independent of the export's working directory.
+fn companion_input_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Companion tracks of one segment that may sound in an exported mix.
+///
+/// Companions are never part of an embedded combined mix, so they join both
+/// Combined and Individual routing. Lane solo silences every segment source
+/// exactly like embedded tracks, and the export never applies a transient
+/// segment solo.
+fn export_companion_sources(
+    segment: &Segment,
+    solo: SegmentSolo,
+) -> Vec<(&AudioTrackSettings, &CompanionAudio)> {
+    if solo.segment_track.is_some() || solo.any_lane_soloed {
+        return Vec::new();
+    }
+    segment
+        .audio_tracks
+        .iter()
+        .filter(|track| track.enabled && !track.removed && !track.muted)
+        .filter_map(|track| {
+            if track.companion_unavailable {
+                return None;
+            }
+            track.companion.as_ref().map(|companion| (track, companion))
+        })
+        .collect()
+}
+
+/// True when at least one segment carries an audible companion track.
+///
+/// Such a project cannot reuse its source file directly: that file has no
+/// companion audio, so the microphone would silently disappear.
+fn project_has_companion_tracks(project: &Project) -> bool {
+    project.segments.iter().any(|segment| {
+        segment.audio_tracks.iter().any(|track| {
+            track.companion.is_some()
+                && !track.companion_unavailable
+                && track.enabled
+                && !track.removed
+                && !track.muted
+        })
+    })
+}
+
+/// Fails early with a clear message when an audible companion file is gone.
+/// A removed, muted or disabled companion may legitimately be missing.
+fn validate_companion_files(project: &Project) -> Result<()> {
+    for (index, segment) in project.segments.iter().enumerate() {
+        for track in &segment.audio_tracks {
+            let Some(companion) = &track.companion else {
+                continue;
+            };
+            if !track.enabled || track.removed || track.muted || track.companion_unavailable {
+                continue;
+            }
+            ensure!(
+                companion.path.is_file(),
+                "segment {index} companion audio is missing: {}",
+                companion.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Builds the deduplicated companion input list.
+///
+/// `base_index` is the FFmpeg input index the first companion follows (segment
+/// inputs, then independent audio clips). Order is first appearance across
+/// segments, which both the filter graph and the FFmpeg command share.
+fn companion_plan(prepared: &PreparedExport, base_index: usize) -> CompanionPlan {
+    let solo = SegmentSolo {
+        segment_track: None,
+        any_lane_soloed: prepared.project.audio_lanes.iter().any(|lane| lane.solo),
+    };
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut consumers = Vec::new();
+    for (segment_index, segment) in prepared.project.segments.iter().enumerate() {
+        for (settings, companion) in export_companion_sources(segment, solo) {
+            let key = companion_input_path(&companion.path);
+            let input_position = match inputs.iter().position(|path| path == &key) {
+                Some(position) => position,
+                None => {
+                    inputs.push(key);
+                    counts.push(0);
+                    inputs.len() - 1
+                }
+            };
+            counts[input_position] += 1;
+            consumers.push(CompanionConsumer {
+                segment_index,
+                track_id: settings.track_id,
+                input_position,
+                input_index: base_index + input_position,
+                split_slot: 0,
+                split_count: 0,
+            });
+        }
+    }
+    let mut used = vec![0_usize; inputs.len()];
+    for consumer in &mut consumers {
+        consumer.split_slot = used[consumer.input_position];
+        used[consumer.input_position] += 1;
+        consumer.split_count = counts[consumer.input_position];
+    }
+    CompanionPlan { inputs, consumers }
+}
+
+/// Trim/offset/pad/speed/gain/pan/fade chain for one companion branch.
+///
+/// `graph_source_ms` is the source timestamp where the filter graph's zero
+/// time starts (the segment's first selected video frame), so the companion's
+/// position at graph zero is `graph_source_ms - offset_ms`.
+fn companion_audio_chain(
+    segment: &Segment,
+    settings: &AudioTrackSettings,
+    companion: &CompanionAudio,
+    graph_source_ms: f64,
+    duration: f64,
+) -> String {
+    let duration = duration.max(0.000_001);
+    let speed = segment.effective_speed();
+    let source_span_ms = duration * speed * 1_000.0;
+    let companion_start_ms = graph_source_ms - companion.offset_ms as f64;
+    let companion_end_ms = companion_start_ms + source_span_ms;
+    let starts_past_file =
+        companion.duration_ms > 0 && companion_start_ms >= companion.duration_ms as f64;
+    if starts_past_file || companion_end_ms <= 0.0 {
+        // The whole segment falls outside the companion file: keep the branch
+        // connected to its input but emit exact silence for the segment.
+        return format!(
+            "volume=0,aformat=channel_layouts=stereo,atrim=duration={duration:.9},apad=whole_dur={duration:.9},atrim=duration={duration:.9},asetpts=PTS-STARTPTS"
+        );
+    }
+
+    let mut chain = vec!["asetpts=PTS-STARTPTS".to_owned()];
+    if companion_start_ms < 0.0 {
+        // The file starts after graph zero: keep `-start` ms of leading
+        // silence and read the file from its first sample.
+        let lead_ms = (-companion_start_ms).round().max(0.0) as u64;
+        chain.push(format!(
+            "atrim=start=0.000000000:end={:.9}",
+            companion_end_ms.max(0.0) / 1_000.0
+        ));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+        if lead_ms > 0 {
+            chain.push(format!("adelay={lead_ms}:all=1"));
+        }
+    } else {
+        chain.push(format!(
+            "atrim=start={:.9}:end={:.9}",
+            companion_start_ms / 1_000.0,
+            companion_end_ms / 1_000.0
+        ));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+    }
+    chain.push("aresample=48000:async=1".to_owned());
+    if let Some(tempo) = export_speed_chain(speed) {
+        chain.push(tempo);
+    }
+    chain.push("aformat=channel_layouts=stereo".to_owned());
+    let pan_left = if settings.pan > 0.0 {
+        1.0 - settings.pan
+    } else {
+        1.0
+    };
+    let pan_right = if settings.pan < 0.0 {
+        1.0 + settings.pan
+    } else {
+        1.0
+    };
+    chain.push(format!("volume={:.8}", clamp_gain(settings.gain)));
+    chain.push(format!(
+        "pan=stereo|c0={pan_left:.8}*c0|c1={pan_right:.8}*c1"
+    ));
+    let output_duration = (duration * 1_000.0).round() as u64;
+    if segment.audio_fade_in_ms > 0 && segment.audio_fade_in_ms < output_duration {
+        chain.push(format!(
+            "afade=t=in:st=0:d={}",
+            seconds(segment.audio_fade_in_ms)
+        ));
+    }
+    if segment.audio_fade_out_ms > 0 && segment.audio_fade_out_ms < output_duration {
+        chain.push(format!(
+            "afade=t=out:st={}:d={}",
+            seconds(output_duration.saturating_sub(segment.audio_fade_out_ms)),
+            seconds(segment.audio_fade_out_ms)
+        ));
+    }
+    chain.push(format!(
+        "apad=whole_dur={},atrim=duration={},asetpts=PTS-STARTPTS",
+        seconds_f64(duration),
+        seconds_f64(duration)
+    ));
+    chain.join(",")
+}
+
+fn clamp_gain(gain: f64) -> f64 {
+    if gain.is_finite() && gain >= 0.0 {
+        gain
+    } else {
+        0.0
+    }
+}
+
+/// Companion branches for one segment, mixed with the embedded result `[aN]`
+/// into `[amiN]`. Returns an empty vector when the segment has no audible
+/// companion (the embedded label then stays in use).
+fn companion_segment_filters(
+    plan: &CompanionPlan,
+    segment_index: usize,
+    segment: &Segment,
+    timing: SegmentTiming,
+    duration: f64,
+    solo: SegmentSolo,
+) -> Vec<String> {
+    let sources = export_companion_sources(segment, solo);
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let graph_source_ms = timing.first_frame_seconds * 1_000.0;
+    let mut filters = Vec::new();
+    let mut labels = vec![format!("[a{segment_index}]")];
+    for (slot, (settings, companion)) in sources.iter().enumerate() {
+        let Some(consumer) = plan.consumer(segment_index, settings.track_id) else {
+            continue;
+        };
+        let source_label = plan.stream_label(consumer);
+        let chain = companion_audio_chain(segment, settings, companion, graph_source_ms, duration);
+        let label = format!("c{segment_index}_{slot}");
+        filters.push(format!("[{source_label}]{chain}[{label}]"));
+        labels.push(format!("[{label}]"));
+    }
+    if labels.len() == 1 {
+        return Vec::new();
+    }
+    // `duration=first` keeps the embedded (already duration-padded) branch as
+    // the reference length so a short or long companion cannot stretch the cut.
+    filters.push(format!(
+        "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[ami{segment_index}]",
+        labels.concat(),
+        labels.len()
+    ));
+    filters
+}
+
+/// True when `track_id` addresses a companion file rather than an embedded
+/// stream of the segment's video.
+fn is_companion_track(track_id: u32) -> bool {
+    track_id >= COMPANION_TRACK_ID_BASE
+}
+
+/// Recorder label that identifies an embedded microphone stream.
+///
+/// Recordings write names such as `Microphone`, `Mic` or `Microphone (USB)`.
+/// The prefix test avoids matching unrelated words that merely contain "mic"
+/// (for example "Dynamic").
+fn is_microphone_label(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    normalized.starts_with("mic") || normalized.contains("microphone")
 }
 
 fn add_blur_filter(
@@ -3695,6 +4503,358 @@ mod tests {
         Ok(())
     }
 
+    fn companion_audio_track(
+        track_id: u32,
+        path: &str,
+        offset_ms: i64,
+        duration_ms: u64,
+    ) -> AudioTrackSettings {
+        AudioTrackSettings {
+            track_id,
+            name: "Microphone".to_owned(),
+            companion: Some(crate::companion_audio::CompanionAudio {
+                path: PathBuf::from(path),
+                offset_ms,
+                duration_ms,
+                ..crate::companion_audio::CompanionAudio::default()
+            }),
+            ..AudioTrackSettings::default()
+        }
+    }
+
+    fn desktop_track(track_id: u32, name: &str) -> AudioTrackSettings {
+        AudioTrackSettings {
+            track_id,
+            name: name.to_owned(),
+            ..AudioTrackSettings::default()
+        }
+    }
+
+    fn companion_info() -> MediaInfo {
+        MediaInfo {
+            duration_ms: 10_000,
+            width: 320,
+            height: 180,
+            display_width: 320,
+            display_height: 180,
+            rotation_degrees: 0,
+            sample_aspect_ratio: (1, 1),
+            fps: 30.0,
+            video_codec: "h264".to_owned(),
+            audio_tracks: vec![crate::library::AudioTrack {
+                index: 0,
+                name: "Desktop".to_owned(),
+                codec: "aac".to_owned(),
+                ..crate::library::AudioTrack::default()
+            }],
+            hdr: false,
+            color: ColorMetadata::default(),
+        }
+    }
+
+    fn graph_shape() -> OutputShape {
+        OutputShape {
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            hdr: false,
+            native_frame_timing: false,
+            color: None,
+        }
+    }
+
+    fn graph_settings() -> ExportSettings {
+        ExportSettings {
+            destination: PathBuf::from("out.mp4"),
+            preset: ExportPreset::Custom,
+            width: Some(320),
+            height: Some(180),
+            fps: Some(30.0),
+            cut_mode: CutMode::Reencode,
+            ..ExportSettings::default()
+        }
+    }
+
+    #[test]
+    fn companion_positive_offset_pads_and_mixes_once_with_embedded_audio() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 250, 10_000),
+        ];
+        let prepared = prepared_for_graph(project, companion_info());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+
+        // The file starts 250 ms after the video: the branch holds silence and
+        // trims 9.75 s of source audio.
+        assert!(
+            graph.contains("[1:a:0]asetpts=PTS-STARTPTS,atrim=start=0.000000000:end=9.750000000"),
+            "{graph}"
+        );
+        assert!(graph.contains("adelay=250:all=1"), "{graph}");
+        assert!(graph.contains("[0:a:0]"), "{graph}");
+        assert!(!graph.contains(":a:1000"), "{graph}");
+        assert!(
+            graph.contains(
+                "[a0][c0_0]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[ami0]"
+            ),
+            "{graph}"
+        );
+        assert!(graph.contains("[ami0]anull[joined_a]"), "{graph}");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_negative_offset_skips_the_files_leading_audio() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", -500, 20_000),
+        ];
+        let prepared = prepared_for_graph(project, companion_info());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        assert!(
+            graph.contains("[1:a:0]asetpts=PTS-STARTPTS,atrim=start=0.500000000:end=10.500000000"),
+            "{graph}"
+        );
+        assert!(!graph.contains("adelay=500"), "{graph}");
+        Ok(())
+    }
+
+    #[test]
+    fn shorter_companion_is_padded_to_the_segment_duration() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 0, 3_000),
+        ];
+        let prepared = prepared_for_graph(project, companion_info());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        assert!(
+            graph.contains("apad=whole_dur=10.000000000,atrim=duration=10.000000000"),
+            "{graph}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn companion_that_starts_past_its_file_is_silent_for_that_segment() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].start_ms = 5_000;
+        project.segments[0].end_ms = 7_000;
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 0, 4_000),
+        ];
+        let mut prepared = prepared_for_graph(project, companion_info());
+        prepared.segment_timing[0].first_frame_seconds = 5.0;
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        assert!(
+            graph.contains(
+                "volume=0,aformat=channel_layouts=stereo,atrim=duration=2.000000000,apad=whole_dur=2.000000000,atrim=duration=2.000000000"
+            ),
+            "{graph}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_companion_uses_one_input_split_across_speed_adjusted_segments() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ];
+        let mut first = Segment::full(path.clone(), 10_000);
+        first.start_ms = 0;
+        first.end_ms = 5_000;
+        first.speed = 2.0;
+        first.audio_tracks = tracks.clone();
+        let mut second = Segment::full(path.clone(), 10_000);
+        second.start_ms = 5_000;
+        second.end_ms = 10_000;
+        second.speed = 2.0;
+        second.audio_tracks = tracks;
+        let mut project = Project::new(path, 10_000);
+        project.segments = vec![first, second];
+        let mut prepared = prepared_for_graph(project, companion_info());
+        prepared.segment_timing[1].first_frame_seconds = 5.0;
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+
+        assert!(graph.contains("[2:a:0]asplit=2[cp0_0][cp0_1]"), "{graph}");
+        assert!(
+            graph.contains("[cp0_0]asetpts=PTS-STARTPTS,atrim=start=0.000000000:end=5.000000000"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("[cp0_1]asetpts=PTS-STARTPTS,atrim=start=5.000000000:end=10.000000000"),
+            "{graph}"
+        );
+        assert_eq!(graph.matches("atempo=2.00000000").count(), 4, "{graph}");
+        assert!(graph.contains("[a0][c0_0]amix"), "{graph}");
+        assert!(graph.contains("[a1][c1_0]amix"), "{graph}");
+        assert_eq!(graph.matches("[2:a:0]").count(), 1, "{graph}");
+        Ok(())
+    }
+
+    #[test]
+    fn companion_is_played_in_combined_mode_without_doubling_the_mix() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "All Audio"),
+            desktop_track(1, "Discord"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ];
+        project.segments[0].audio_mode = Some(AudioMode::Combined);
+        let prepared = prepared_for_graph(project, companion_info_with_mic());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        assert!(graph.contains("[0:a:0]"), "{graph}");
+        assert!(!graph.contains("[0:a:1]"), "{graph}");
+        assert!(graph.contains("[1:a:0]"), "{graph}");
+        assert!(graph.contains("[a0][c0_0]amix=inputs=2"), "{graph}");
+        Ok(())
+    }
+
+    fn companion_info_with_mic() -> MediaInfo {
+        let mut info = companion_info();
+        info.audio_tracks.push(crate::library::AudioTrack {
+            index: 1,
+            name: "Microphone".to_owned(),
+            codec: "aac".to_owned(),
+            ..crate::library::AudioTrack::default()
+        });
+        info
+    }
+
+    #[test]
+    fn companion_replaces_an_embedded_microphone_stream() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Game"),
+            desktop_track(1, "Microphone"),
+            companion_audio_track(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ];
+        let prepared = prepared_for_graph(project, companion_info_with_mic());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        // Desktop audio stays; the embedded microphone is replaced, not doubled.
+        assert!(graph.contains("[0:a:0]"), "{graph}");
+        assert!(!graph.contains("[0:a:1]"), "{graph}");
+        assert!(graph.contains("[1:a:0]"), "{graph}");
+        assert!(graph.contains("[a0][c0_0]amix=inputs=2"), "{graph}");
+        Ok(())
+    }
+
+    #[test]
+    fn muted_companion_keeps_the_embedded_microphone() -> Result<()> {
+        let path = PathBuf::from("source.mp4");
+        let mut project = Project::new(path, 10_000);
+        let mut companion = companion_audio_track(1000, "C:/clips/mic.m4a", 0, 10_000);
+        companion.muted = true;
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Game"),
+            desktop_track(1, "Microphone"),
+            companion,
+        ];
+        let prepared = prepared_for_graph(project, companion_info_with_mic());
+        let directory = tempfile::tempdir()?;
+        let graph = build_filter_graph(
+            &prepared,
+            &graph_settings(),
+            &graph_shape(),
+            directory.path(),
+        )?;
+        assert!(graph.contains("[0:a:1]"), "{graph}");
+        assert!(!graph.contains("[1:a:0]"), "{graph}");
+        Ok(())
+    }
+
+    #[test]
+    fn combined_original_job_honors_the_companion_offset() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let video = directory.path().join("video.mp4");
+        let mic = directory.path().join("mic.m4a");
+        fs::write(&video, b"")?;
+        fs::write(&mic, b"")?;
+        let output = directory.path().join("out.mp4");
+
+        let late = crate::companion_audio::CompanionAudio {
+            path: mic.clone(),
+            offset_ms: 250,
+            ..crate::companion_audio::CompanionAudio::default()
+        };
+        let job = combined_original_job(&video, &late, &output)?;
+        assert!(
+            job.arguments
+                .iter()
+                .any(|arg| arg.contains("adelay=250:all=1")),
+            "{:?}",
+            job.arguments
+        );
+
+        let early = crate::companion_audio::CompanionAudio {
+            path: mic,
+            offset_ms: -500,
+            ..crate::companion_audio::CompanionAudio::default()
+        };
+        let job = combined_original_job(&video, &early, &output)?;
+        assert!(
+            job.arguments
+                .iter()
+                .any(|arg| arg.contains("atrim=start=0.500000000")),
+            "{:?}",
+            job.arguments
+        );
+        Ok(())
+    }
+
     #[test]
     fn export_lane_solo_excludes_clips_on_other_lanes() -> Result<()> {
         use crate::project::AudioLane;
@@ -4295,6 +5455,325 @@ mod tests {
         Ok(source)
     }
 
+    /// Media tools for tests that should run without manual setup. Falls back
+    /// to the installed application's bundled binaries.
+    fn pinned_media_tools() -> Option<(PathBuf, PathBuf)> {
+        if let Some(tools) = media_tools() {
+            return Some(tools);
+        }
+        let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join(r"Programs\NoiseToggle Clip Studio\media");
+        let ffmpeg = directory.join("ffmpeg.exe");
+        let ffprobe = directory.join("ffprobe.exe");
+        (ffmpeg.is_file() && ffprobe.is_file()).then_some((ffmpeg, ffprobe))
+    }
+
+    /// A video with embedded 1 kHz beeps at 1 s and 4 s plus a separate
+    /// microphone file whose 2 kHz click is at 2 s.
+    fn make_companion_fixtures(ffmpeg: &Path, directory: &Path) -> Result<(PathBuf, PathBuf)> {
+        let video = directory.join("companion-video.mp4");
+        let mic = directory.join("companion-mic.m4a");
+        let status = media_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.8*sin(2*PI*1000*t):sample_rate=48000:duration=0.15",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.8*sin(2*PI*1000*t):sample_rate=48000:duration=0.15",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=6",
+                "-filter_complex",
+                "[1:a]aformat=channel_layouts=stereo,adelay=1000|1000[b1];[2:a]aformat=channel_layouts=stereo,adelay=4000|4000[b2];[3:a][b1][b2]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-t",
+                "6",
+            ])
+            .arg(&video)
+            .status()?;
+        ensure!(status.success(), "Could not create companion video fixture");
+
+        let status = media_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.9*sin(2*PI*2000*t):sample_rate=48000:duration=0.05",
+                "-filter_complex",
+                "[1:a]aformat=channel_layouts=stereo,adelay=2000|2000[b];[0:a][b]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
+                "-map",
+                "[a]",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ])
+            .arg(&mic)
+            .status()?;
+        ensure!(
+            status.success(),
+            "Could not create companion microphone fixture"
+        );
+        Ok((video, mic))
+    }
+
+    /// First sample above `threshold` after a 100 ms settling window, measured
+    /// through a narrow band around `frequency`.
+    fn tone_onset_seconds(
+        ffmpeg: &Path,
+        path: &Path,
+        frequency: f64,
+        threshold: f64,
+    ) -> Result<f64> {
+        let filter = format!("bandpass=f={frequency}:width_type=h:w=100,aresample=48000");
+        let output = media_command(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args([
+                "-vn", "-af", &filter, "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+            ])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Decode {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (samples, remainder) = output.stdout.as_chunks::<2>();
+        ensure!(remainder.is_empty(), "PCM output has a partial sample");
+        let skip = 4_800; // 100 ms
+        for (index, bytes) in samples.iter().enumerate().skip(skip) {
+            let sample = f64::from(i16::from_le_bytes(*bytes)) / 32_768.0;
+            if sample.abs() > threshold {
+                return Ok(index as f64 / 48_000.0);
+            }
+        }
+        bail!(
+            "no {frequency} Hz onset above {threshold} in {}",
+            path.display()
+        )
+    }
+
+    /// Real export of a generated pair: an embedded beep at 1 s and a
+    /// microphone click at 2 s, both shifted by the 500 ms segment start. The
+    /// measured onset separation must stay within 30 ms of the source.
+    #[test]
+    fn real_companion_export_keeps_microphone_onset_aligned() -> Result<()> {
+        let Some((ffmpeg, ffprobe)) = pinned_media_tools() else {
+            eprintln!("Skipped companion onset export: FFmpeg is unavailable");
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let (video, mic) = make_companion_fixtures(&ffmpeg, directory.path())?;
+        let destination = directory.path().join("companion-out.mp4");
+        let mut project = Project::new(video, 6_000);
+        project.segments[0].start_ms = 500;
+        project.segments[0].end_ms = 5_500;
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, mic.to_string_lossy().as_ref(), 0, 6_000),
+        ];
+        let settings = ExportSettings {
+            destination: destination.clone(),
+            preset: ExportPreset::Custom,
+            width: Some(320),
+            height: Some(180),
+            fps: Some(30.0),
+            cut_mode: CutMode::Reencode,
+            encoder: Some(software_encoder_for(&ffmpeg)),
+            ..ExportSettings::default()
+        };
+        export(
+            &project,
+            &settings,
+            &ffmpeg,
+            &ffprobe,
+            &CancellationToken::default(),
+            |_| {},
+        )?;
+        ensure!(destination.is_file(), "export produced no file");
+
+        let beep = tone_onset_seconds(&ffmpeg, &destination, 1_000.0, 0.2)?;
+        let click = tone_onset_seconds(&ffmpeg, &destination, 2_000.0, 0.25)?;
+        let expected_beep = 0.5;
+        let expected_click = 1.5;
+        let sync_error_ms = ((click - beep) - (expected_click - expected_beep)) * 1_000.0;
+        eprintln!(
+            "companion onset alignment: beep={beep:.4}s click={click:.4}s sync error={sync_error_ms:.2} ms"
+        );
+        ensure!((0.2..0.9).contains(&beep), "embedded beep onset {beep:.4}s");
+        ensure!(
+            (1.2..1.9).contains(&click),
+            "microphone click onset {click:.4}s"
+        );
+        ensure!(
+            sync_error_ms.abs() <= 30.0,
+            "companion sync error {sync_error_ms:.2} ms"
+        );
+        Ok(())
+    }
+
+    /// The upload helper must copy the video and expose the mixed program, the
+    /// microphone, and the untouched embedded tracks.
+    #[test]
+    fn combined_original_job_copies_video_and_publishes_mix_plus_sources() -> Result<()> {
+        let Some((ffmpeg, ffprobe)) = pinned_media_tools() else {
+            eprintln!("Skipped combined original job: FFmpeg is unavailable");
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let (video, mic) = make_companion_fixtures(&ffmpeg, directory.path())?;
+        let companion = crate::companion_audio::CompanionAudio {
+            path: mic,
+            duration_ms: 6_000,
+            ..crate::companion_audio::CompanionAudio::default()
+        };
+        let output_path = directory.path().join("upload.mp4");
+        let job = combined_original_job(&video, &companion, &output_path)?;
+        job.run(&ffmpeg)?;
+        ensure!(output_path.is_file(), "combined original job wrote no file");
+
+        let probe = media_command(&ffprobe)
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&output_path)
+            .output()?;
+        ensure!(
+            probe.status.success(),
+            "Probe combined output: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let document: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let streams = document["streams"]
+            .as_array()
+            .context("combined output has no stream list")?;
+        let video_stream = streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .context("combined output has no video")?;
+        assert_eq!(video_stream["codec_name"], "h264");
+        let audio = streams
+            .iter()
+            .filter(|stream| stream["codec_type"] == "audio")
+            .collect::<Vec<_>>();
+        assert_eq!(audio.len(), 3, "mix + microphone + original embedded track");
+        assert_eq!(audio[0]["tags"]["name"], "All audio");
+        assert_eq!(audio[1]["tags"]["name"], "Microphone");
+        assert_eq!(audio[0]["disposition"]["default"], 1);
+        assert_eq!(audio[1]["disposition"]["default"], 0);
+        assert_eq!(audio[2]["disposition"]["default"], 0);
+        Ok(())
+    }
+
+    /// Original-quality export of an unchanged recording must keep the video
+    /// stream-copied and still mix the separate microphone into the audio.
+    #[test]
+    fn real_original_quality_export_copies_video_and_mixes_the_microphone() -> Result<()> {
+        let Some((ffmpeg, ffprobe)) = pinned_media_tools() else {
+            eprintln!("Skipped original companion export: FFmpeg is unavailable");
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let (video, mic) = make_companion_fixtures(&ffmpeg, directory.path())?;
+        let destination = directory.path().join("original-companion.mp4");
+        let mut project = Project::new(video, 6_000);
+        project.segments[0].audio_tracks = vec![
+            desktop_track(0, "Desktop"),
+            companion_audio_track(1000, mic.to_string_lossy().as_ref(), 0, 6_000),
+        ];
+        let settings = ExportSettings {
+            destination: destination.clone(),
+            preset: ExportPreset::Original,
+            cut_mode: CutMode::Auto,
+            require_output_file: true,
+            ..ExportSettings::default()
+        };
+        let outcome = export(
+            &project,
+            &settings,
+            &ffmpeg,
+            &ffprobe,
+            &CancellationToken::default(),
+            |_| {},
+        )?;
+        assert_eq!(outcome.media_mode, ExportMediaMode::KeyframeStreamCopy);
+        assert_eq!(outcome.accuracy, CutAccuracy::Keyframe);
+        ensure!(
+            destination.is_file(),
+            "original companion export wrote no file"
+        );
+
+        let probe = media_command(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&destination)
+            .output()?;
+        ensure!(
+            probe.status.success(),
+            "probe output: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let document: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let streams = document["streams"]
+            .as_array()
+            .context("original export has no stream list")?;
+        assert_eq!(streams.len(), 2, "video + one mixed audio track");
+        assert_eq!(streams[0]["codec_type"], "video");
+        assert_eq!(streams[0]["codec_name"], "h264");
+        assert_eq!(streams[1]["codec_type"], "audio");
+        assert_eq!(streams[1]["codec_name"], "aac");
+        let duration = document["format"]["duration"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .context("original export has no duration")?;
+        assert!((duration - 6.0).abs() < 0.1, "duration {duration}");
+        Ok(())
+    }
+
     fn software_encoder_for(ffmpeg: &Path) -> SelectedEncoder {
         software_encoder(ffmpeg, Codec::H264, Quality::High)
     }
@@ -4700,6 +6179,7 @@ mod tests {
                 muted: false,
                 enabled: true,
                 removed: false,
+                ..AudioTrackSettings::default()
             }],
         )?;
         project.set_master_gain(0.9)?;

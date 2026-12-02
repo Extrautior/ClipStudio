@@ -14,6 +14,7 @@ mod icons;
 mod inspectors;
 mod library;
 mod pages;
+mod projects;
 mod recording_picker;
 pub(crate) mod theme;
 mod timeline;
@@ -1231,4 +1232,11 @@ mod timecode_ui_tests {
         assert_eq!(parse_timecode_milliseconds("1:02:03:04"), None);
         assert_eq!(parse_timecode_milliseconds("-1"), None);
     }
+}
+
+/// QA-only: open the Audio inspector and expand the audio lanes so a
+/// screenshot harness can capture them without driving the pointer.
+pub(crate) fn qa_show_audio(context: &egui::Context) {
+    editor::select_editor_tool_at(context, EditorTool::Audio);
+    timeline::show_audio_lanes(context);
 }

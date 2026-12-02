@@ -1933,6 +1933,26 @@ impl FfmpegDecoder {
         cancel: &AtomicBool,
         deadline: Instant,
     ) -> Result<(), CacheError> {
+        let fast = self.thumbnail_attempt(job, out, cancel, deadline, true);
+        let produced = fast.is_ok() && fs::metadata(out).is_ok_and(|meta| meta.len() > 0);
+        if produced || cancel.load(Ordering::Relaxed) {
+            return fast;
+        }
+        // Some recordings (for example clips trimmed by Medal) contain a single
+        // keyframe at the very start, so keyframe-only decoding after the seek
+        // point yields no frame at all. Fall back to a normal decode once.
+        let _ = fs::remove_file(out);
+        self.thumbnail_attempt(job, out, cancel, deadline, false)
+    }
+
+    fn thumbnail_attempt(
+        &self,
+        job: &ThumbnailJob,
+        out: &Path,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        keyframes_only: bool,
+    ) -> Result<(), CacheError> {
         let mut command = cache_media_command(&job.ffmpeg);
         command
             .arg("-nostdin")
@@ -1941,13 +1961,17 @@ impl FfmpegDecoder {
             .arg("error")
             .arg("-y")
             .arg("-ss")
-            .arg(job.timestamp.ffmpeg_seconds())
+            .arg(job.timestamp.ffmpeg_seconds());
+        if keyframes_only {
             // A 320x180 timeline thumbnail does not need an exact frame; the
             // nearest keyframe avoids decoding a whole GOP per sample, which
             // used to cost seconds of disk reads per timeline row.
-            .arg("-noaccurate_seek")
-            .arg("-skip_frame")
-            .arg("nokey")
+            command
+                .arg("-noaccurate_seek")
+                .arg("-skip_frame")
+                .arg("nokey");
+        }
+        command
             .arg("-i")
             .arg(&job.source)
             .arg("-map")
@@ -2788,6 +2812,70 @@ mod tests {
             .map(|peak| peak.max.unsigned_abs().max(peak.min.unsigned_abs()))
             .max()
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_companion_file_has_its_own_stable_waveform_key() {
+        let temp = tempfile::tempdir().expect("temporary test directory");
+        let (decoder, counters) = amplitude_decoder();
+        let cache = fake_cache(&temp, decoder, |config| {
+            config.waveform_sample_rate = 4;
+            config.waveform_buckets = 2;
+            config.waveform_max_seconds = 10;
+        });
+        let video = stamp(&temp);
+        let audio_path = temp.path().join("source.m4a");
+        fs::write(&audio_path, b"microphone bytes").expect("companion fixture");
+        let companion = SourceStamp::read(&audio_path).expect("companion stamp");
+
+        let request = |source: &SourceStamp| {
+            cache
+                .request_waveform(source.clone(), 0)
+                .receiver()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("completion")
+                .expect("waveform")
+        };
+
+        let first = request(&companion);
+        assert_eq!(peak_level(&first.waveform), 1200);
+        let demux_after_first = counters.demuxes.load(Ordering::SeqCst);
+        let decodes_after_first = counters.waveforms.load(Ordering::SeqCst);
+        assert_eq!(demux_after_first, 1);
+
+        // The unchanged m4a is served from the cache, never re-decoded.
+        let second = request(&companion);
+        assert_eq!(peak_level(&second.waveform), 1200);
+        assert_eq!(
+            counters.demuxes.load(Ordering::SeqCst),
+            demux_after_first,
+            "an unchanged companion must not be re-demuxed"
+        );
+        assert_eq!(
+            counters.waveforms.load(Ordering::SeqCst),
+            decodes_after_first,
+            "an unchanged companion must not be re-decoded"
+        );
+
+        // The video and the companion never share a key, even for stream 0.
+        let _ = request(&video);
+        assert_eq!(
+            counters.demuxes.load(Ordering::SeqCst),
+            demux_after_first + 1,
+            "the video is a different waveform source"
+        );
+
+        // Replacing the m4a changes only the companion key.
+        thread::sleep(Duration::from_millis(5));
+        fs::write(&audio_path, b"microphone bytes replaced").expect("replacement fixture");
+        let replaced = SourceStamp::read(&audio_path).expect("replacement stamp");
+        assert_ne!(replaced, companion);
+        let _ = request(&replaced);
+        assert_eq!(
+            counters.demuxes.load(Ordering::SeqCst),
+            demux_after_first + 2,
+            "a changed companion is decoded once more"
+        );
     }
 
     #[test]

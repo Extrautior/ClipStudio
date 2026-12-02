@@ -5,6 +5,7 @@
 //! hardware path. Project audio ordinals identify streams while mpv track IDs
 //! provide the input labels.
 
+use noisetoggle_clip_studio::companion_audio::{COMPANION_TRACK_ID_BASE, CompanionAudio};
 use noisetoggle_clip_studio::playback::{Track, TrackKind};
 use noisetoggle_clip_studio::project::{
     AudioTrackSettings, Project, Segment, SegmentSolo, effective_clip_gain_with_solo,
@@ -50,6 +51,8 @@ fn mix_graph(
 /// graph while previewing should pass the current absolute source timestamp so
 /// fade envelopes resume from the correct point instead of restarting. The
 /// neutral single-track passthrough decision is unchanged.
+// The app calls `mix_graph_at_with_segment_solo`; tests keep this form.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mix_graph_at(
     project: &Project,
     segment_index: usize,
@@ -57,23 +60,76 @@ pub(crate) fn mix_graph_at(
     audition: Option<i64>,
     source_ms: u64,
 ) -> Option<String> {
+    mix_graph_at_with_segment_solo(project, segment_index, tracks, audition, None, source_ms)
+}
+
+/// Variant that also accepts a transient segment-track solo.
+///
+/// `segment_solo` is the saved track id the user is monitoring alone. Embedded
+/// ordinals keep the existing `audition` (mpv track id) path. A companion id
+/// (>= [`COMPANION_TRACK_ID_BASE`]) has no mpv track, so this argument is how
+/// the microphone row's Solo button isolates it.
+pub(crate) fn mix_graph_at_with_segment_solo(
+    project: &Project,
+    segment_index: usize,
+    tracks: &[Track],
+    audition: Option<i64>,
+    segment_solo: Option<u32>,
+    source_ms: u64,
+) -> Option<String> {
     let segment = project.segments.get(segment_index)?;
     if segment.end_ms <= segment.start_ms {
         return None;
     }
 
+    let companion_solo = segment_solo.filter(|track_id| *track_id >= COMPANION_TRACK_ID_BASE);
     let available = source_audio_tracks(tracks);
     let first = available.first().copied();
+    // A companion solo isolates the microphone: no embedded stream may sound.
+    // An embedded segment solo reuses the existing mpv-track audition path.
+    let embedded_audition = if companion_solo.is_some() {
+        None
+    } else if let Some(ordinal) = segment_solo {
+        available
+            .iter()
+            .find(|(candidate, _)| *candidate == ordinal)
+            .map(|(_, track)| track.id)
+    } else {
+        audition
+    };
     let any_lane_soloed = project.audio_lanes.iter().any(|lane| lane.solo);
-    let segment_solo_active = audition.is_some();
+    let segment_solo_active = embedded_audition.is_some() || segment_solo.is_some();
+    let source_offset_seconds = source_ms.clamp(segment.start_ms, segment.end_ms) as f64 / 1_000.0;
+    let fade = fade_window(segment);
     // Independent audio clips live on the output timeline. Their graph
     // contributions are placed relative to the current playback origin.
-    let clip_chains = if project.master_muted {
+    let mut clip_chains = if project.master_muted {
         Vec::new()
     } else {
         preview_clip_chains(project, segment_index, source_ms, segment_solo_active)
     };
-    // A segment without any source audio can still carry external clips.
+    // The separate microphone file is decoded through the same `amovie` path
+    // as an external clip and mixed into the segment's graph. A companion has
+    // no mpv track, so a transient embedded-source audition silences it and a
+    // lane solo silences it exactly like an embedded segment track.
+    let mut companion_audible = false;
+    if !project.master_muted {
+        let clip_count = clip_chains.len();
+        let companion_chains = preview_companion_chains(
+            segment,
+            source_ms,
+            audition,
+            segment_solo,
+            any_lane_soloed,
+            fade,
+            source_offset_seconds,
+            clip_chains.len(),
+        );
+        clip_chains.extend(companion_chains);
+        companion_audible = clip_chains.len() > clip_count;
+    }
+    // A segment without any source audio can still carry external clips or a
+    // companion microphone.
     if first.is_none() && clip_chains.is_empty() {
         return None;
     }
@@ -82,18 +138,16 @@ pub(crate) fn mix_graph_at(
         segment,
         tracks,
         &available,
-        audition,
+        embedded_audition,
         any_lane_soloed,
-        clip_chains.is_empty(),
+        clip_chains.is_empty() && segment_solo.is_none(),
     ) {
         return None;
     }
-    let source_offset_seconds = source_ms.clamp(segment.start_ms, segment.end_ms) as f64 / 1_000.0;
-    let selected =
-        audition.and_then(|id| available.iter().copied().find(|(_, track)| track.id == id));
-    let fade = fade_window(segment);
+    let selected = embedded_audition
+        .and_then(|id| available.iter().copied().find(|(_, track)| track.id == id));
 
-    let mut inputs = if project.master_muted {
+    let mut inputs = if project.master_muted || companion_solo.is_some() {
         Vec::new()
     } else if let Some((ordinal, track)) = selected {
         // Preview audition is a monitoring override: it selects exactly one
@@ -118,7 +172,8 @@ pub(crate) fn mix_graph_at(
         }
     } else {
         // Single shared definition (also used by export): routing mode,
-        // removal, mute, solo and gain.
+        // removal, mute, solo and gain. Companion ids never match an mpv track;
+        // their branches are built by `preview_companion_chains`.
         effective_segment_sources(
             segment,
             SegmentSolo {
@@ -127,6 +182,14 @@ pub(crate) fn mix_graph_at(
             },
         )
         .into_iter()
+        .filter(|source| {
+            // A separate microphone replaces an embedded microphone stream so
+            // the voice is never doubled. Desktop/stem tracks stay.
+            !(companion_audible
+                && segment.audio_tracks.iter().any(|track| {
+                    track.track_id == source.track_id && is_microphone_label(&track.name)
+                }))
+        })
         .filter_map(|source| {
             available
                 .iter()
@@ -202,6 +265,13 @@ fn source_audio_tracks(tracks: &[Track]) -> Vec<(u32, &Track)> {
         .enumerate()
         .filter_map(|(ordinal, track)| u32::try_from(ordinal).ok().map(|ordinal| (ordinal, track)))
         .collect()
+}
+
+/// Recorder label that identifies an embedded microphone stream (mirrors the
+/// export-side rule). The prefix test avoids matching "Dynamic".
+fn is_microphone_label(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    normalized.starts_with("mic") || normalized.contains("microphone")
 }
 
 fn is_plain_single_track_passthrough(
@@ -348,6 +418,151 @@ fn preview_clip_chains(
         chains.push(format!("{}[{label}]", chain.join(",")));
     }
     chains
+}
+
+/// Companion microphone branches for the current segment, anchored to the
+/// current playback origin so seeking, scrubbing and segment boundaries stay
+/// in sync. `start_index` continues the external-clip label numbering.
+#[allow(clippy::too_many_arguments)]
+fn preview_companion_chains(
+    segment: &Segment,
+    source_ms: u64,
+    audition: Option<i64>,
+    segment_solo: Option<u32>,
+    any_lane_soloed: bool,
+    fade: FadeWindow,
+    source_offset_seconds: f64,
+    start_index: usize,
+) -> Vec<String> {
+    // An embedded-source audition isolates exactly one mpv track. An embedded
+    // segment solo does the same. A companion solo (track id >= the base) only
+    // sounds its own row. A soloed lane silences every segment source unless a
+    // companion row is itself soloed, mirroring the embedded audition override.
+    let companion_solo = segment_solo.filter(|track_id| *track_id >= COMPANION_TRACK_ID_BASE);
+    if segment_solo.is_some() && companion_solo.is_none() {
+        return Vec::new();
+    }
+    if companion_solo.is_none() && (audition.is_some() || any_lane_soloed) {
+        return Vec::new();
+    }
+    let origin_ms = source_ms.clamp(segment.start_ms, segment.end_ms);
+    let span_ms = segment.end_ms.saturating_sub(origin_ms);
+    if span_ms == 0 {
+        return Vec::new();
+    }
+    let mut chains = Vec::new();
+    for track in &segment.audio_tracks {
+        let Some(companion) = &track.companion else {
+            continue;
+        };
+        if track.companion_unavailable {
+            continue;
+        }
+        match companion_solo {
+            Some(soloed) if soloed == track.track_id => {
+                // Monitoring override: play the soloed row even when its saved
+                // mute or enable flag differs. A removed source stays silent.
+                if track.removed {
+                    continue;
+                }
+            }
+            Some(_) => continue,
+            None => {
+                if !track.enabled || track.removed || track.muted {
+                    continue;
+                }
+            }
+        }
+        let chain = companion_preview_chain(
+            track,
+            companion,
+            origin_ms,
+            span_ms,
+            fade,
+            source_offset_seconds,
+        );
+        let label = format!("nt_live_x{}", start_index + chains.len());
+        chains.push(format!("{chain}[{label}]"));
+    }
+    chains
+}
+
+/// One companion branch decoded with `amovie` (the external-clip path).
+///
+/// `origin_ms` is the source position the graph starts at and `span_ms` is the
+/// remaining segment length in source time. Graph time is source time because
+/// mpv applies the clip's playback rate to the whole graph, so the companion
+/// needs no tempo filter of its own.
+fn companion_preview_chain(
+    settings: &AudioTrackSettings,
+    companion: &CompanionAudio,
+    origin_ms: u64,
+    span_ms: u64,
+    fade: FadeWindow,
+    source_offset_seconds: f64,
+) -> String {
+    let span_seconds = span_ms as f64 / 1_000.0;
+    let silence = || {
+        format!("anullsrc=r=48000:cl=stereo,atrim=duration={span_seconds:.9},asetpts=PTS-STARTPTS")
+    };
+    // Companion time of the playback origin.
+    let position_ms = origin_ms as i64 - companion.offset_ms;
+    let end_position_ms = position_ms.saturating_add(span_ms as i64);
+    if (companion.duration_ms > 0 && position_ms >= companion.duration_ms as i64)
+        || end_position_ms <= 0
+    {
+        return silence();
+    }
+
+    let mut chain = Vec::new();
+    if position_ms < 0 {
+        // The file starts after the origin: hold silence, then read from zero.
+        let lead_ms = (-position_ms).min(span_ms as i64) as u64;
+        let play_ms = span_ms - lead_ms;
+        if play_ms == 0 {
+            return silence();
+        }
+        chain.push(format!(
+            "amovie=filename={}:seek_point=0.000000000:stream_index=0",
+            escape_filter_path(&companion.path)
+        ));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+        chain.push("aresample=48000".to_owned());
+        chain.push("aformat=channel_layouts=stereo".to_owned());
+        chain.push(format!("atrim=duration={:.9}", play_ms as f64 / 1_000.0));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+        chain.push(format!("adelay={lead_ms}:all=1"));
+    } else {
+        chain.push(format!(
+            "amovie=filename={}:seek_point={:.9}:stream_index=0",
+            escape_filter_path(&companion.path),
+            position_ms as f64 / 1_000.0
+        ));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+        chain.push("aresample=48000".to_owned());
+        chain.push("aformat=channel_layouts=stereo".to_owned());
+        chain.push(format!("atrim=duration={span_seconds:.9}"));
+        chain.push("asetpts=PTS-STARTPTS".to_owned());
+    }
+    let pan = if settings.pan.is_finite() {
+        settings.pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let left = if pan > 0.0 { 1.0 - pan } else { 1.0 };
+    let right = if pan < 0.0 { 1.0 + pan } else { 1.0 };
+    let gain = if settings.gain.is_finite() && settings.gain >= 0.0 {
+        settings.gain
+    } else {
+        0.0
+    };
+    chain.push(volume_filter(gain, fade, source_offset_seconds));
+    chain.push(format!("pan=stereo|c0={left:.8}*c0|c1={right:.8}*c1"));
+    // A shorter file must not shorten the graph; silence fills the remainder.
+    chain.push(format!("apad=whole_dur={span_seconds:.9}"));
+    chain.push(format!("atrim=duration={span_seconds:.9}"));
+    chain.push("asetpts=PTS-STARTPTS".to_owned());
+    chain.join(",")
 }
 
 /// Escapes a filesystem path for the `amovie` filter's `filename` option.
@@ -1255,6 +1470,186 @@ mod tests {
             "{graph}"
         );
         assert!(!graph.contains("filename='"), "{graph}");
+    }
+
+    fn companion_settings(
+        track_id: u32,
+        path: &str,
+        offset_ms: i64,
+        duration_ms: u64,
+    ) -> AudioTrackSettings {
+        AudioTrackSettings {
+            track_id,
+            name: "Microphone".to_owned(),
+            companion: Some(CompanionAudio {
+                path: PathBuf::from(path),
+                offset_ms,
+                duration_ms,
+                ..CompanionAudio::default()
+            }),
+            ..AudioTrackSettings::default()
+        }
+    }
+
+    #[test]
+    fn companion_mic_holds_silence_for_a_positive_offset() {
+        let mut mic = companion_settings(1000, "C:/clips/mic.m4a", 250, 10_000);
+        mic.gain = 0.5;
+        mic.pan = -1.0;
+        let project = project_with_tracks(vec![settings(0, 1.0, 0.0), mic]);
+        let graph = mix_graph(&project, 0, &[audio(5, "Game")], None).unwrap();
+
+        // The file starts 250 ms after the video: silence, then its samples.
+        assert!(
+            graph.contains(
+                r"amovie=filename=C\\:/clips/mic.m4a:seek_point=0.000000000:stream_index=0"
+            ),
+            "{graph}"
+        );
+        assert!(graph.contains("atrim=duration=9.750000000"), "{graph}");
+        assert!(graph.contains("adelay=250:all=1"), "{graph}");
+        assert!(graph.contains("volume=0.50000000"), "{graph}");
+        assert!(
+            graph.contains("pan=stereo|c0=1.00000000*c0|c1=0.00000000*c1"),
+            "{graph}"
+        );
+        // Embedded audio plus the microphone are mixed, never only one.
+        assert!(graph.contains("[aid5]"), "{graph}");
+        assert!(graph.contains("[nt_live_x0]"), "{graph}");
+    }
+
+    #[test]
+    fn companion_mic_uses_the_current_source_position_after_a_seek() {
+        // Negative offset: the file starts 500 ms before the video, so its
+        // first played sample at source zero is 0.5 s into the file.
+        let project = project_with_tracks(vec![
+            settings(0, 1.0, 0.0),
+            companion_settings(1000, "C:/clips/mic.m4a", -500, 20_000),
+        ]);
+        let tracks = [audio(5, "Game")];
+        let graph = mix_graph(&project, 0, &tracks, None).unwrap();
+        assert!(graph.contains("seek_point=0.500000000"), "{graph}");
+        assert!(!graph.contains("adelay="), "{graph}");
+
+        let resumed = mix_graph_at(&project, 0, &tracks, None, 3_000).unwrap();
+        assert!(resumed.contains("seek_point=3.500000000"), "{resumed}");
+        assert!(resumed.contains("atrim=duration=7.000000000"), "{resumed}");
+    }
+
+    #[test]
+    fn companion_mic_is_silent_when_muted_or_a_lane_is_soloed() {
+        let mut project = project_with_tracks(vec![
+            settings(0, 1.0, 0.0),
+            companion_settings(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ]);
+        let tracks = [audio(5, "Game")];
+        assert!(
+            mix_graph(&project, 0, &tracks, None)
+                .unwrap()
+                .contains("amovie=")
+        );
+
+        project.segments[0].audio_tracks[1].muted = true;
+        assert!(
+            !mix_graph(&project, 0, &tracks, None)
+                .unwrap()
+                .contains("amovie=")
+        );
+
+        project.segments[0].audio_tracks[1].muted = false;
+        project
+            .audio_lanes
+            .push(noisetoggle_clip_studio::project::AudioLane {
+                id: 1,
+                solo: true,
+                ..noisetoggle_clip_studio::project::AudioLane::default()
+            });
+        assert!(
+            !mix_graph(&project, 0, &tracks, None)
+                .unwrap()
+                .contains("amovie=")
+        );
+    }
+
+    #[test]
+    fn auditioning_an_embedded_source_silences_the_companion_mic() {
+        let project = project_with_tracks(vec![
+            settings(0, 1.0, 0.0),
+            companion_settings(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ]);
+        let tracks = [audio(5, "Game")];
+        let graph = mix_graph(&project, 0, &tracks, Some(5)).unwrap();
+        assert!(graph.contains("[aid5]"), "{graph}");
+        assert!(!graph.contains("amovie="), "{graph}");
+    }
+
+    #[test]
+    fn a_companion_only_segment_still_produces_a_mix_graph() {
+        let project = project_with_tracks(vec![companion_settings(
+            1000,
+            "C:/clips/mic.m4a",
+            0,
+            10_000,
+        )]);
+        let graph = mix_graph(&project, 0, &[video(1)], None)
+            .expect("companion audio must not depend on an embedded stream");
+        assert!(graph.contains("amovie="), "{graph}");
+        assert!(!graph.contains("[aid"), "{graph}");
+        assert!(graph.contains("[ao]"), "{graph}");
+        // mpv applies the segment speed to the whole graph: no extra tempo.
+        assert!(!graph.contains("atempo="), "{graph}");
+    }
+
+    #[test]
+    fn companion_replaces_an_embedded_microphone_in_preview() {
+        let mut game = settings(0, 1.0, 0.0);
+        game.name = "Game".to_owned();
+        let mut embedded_mic = settings(1, 1.0, 0.0);
+        embedded_mic.name = "Microphone".to_owned();
+        let mut project = project_with_tracks(vec![
+            game,
+            embedded_mic,
+            companion_settings(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ]);
+        let tracks = [audio(5, "Game"), audio(6, "Microphone")];
+
+        let graph = mix_graph(&project, 0, &tracks, None).unwrap();
+        assert!(graph.contains("[aid5]"), "{graph}");
+        assert!(!graph.contains("[aid6]"), "{graph}");
+        assert!(graph.contains("amovie="), "{graph}");
+
+        project.segments[0].audio_tracks[2].muted = true;
+        let graph = mix_graph(&project, 0, &tracks, None).unwrap();
+        assert!(graph.contains("[aid6]"), "{graph}");
+        assert!(!graph.contains("amovie="), "{graph}");
+    }
+
+    #[test]
+    fn soloing_the_companion_row_isolates_the_microphone() {
+        let project = project_with_tracks(vec![
+            settings(0, 1.0, 0.0),
+            companion_settings(1000, "C:/clips/mic.m4a", 0, 10_000),
+        ]);
+        let tracks = [audio(5, "Game")];
+        let graph = mix_graph_at_with_segment_solo(&project, 0, &tracks, None, Some(1000), 0)
+            .expect("a soloed companion must still build a graph");
+        assert!(graph.contains("amovie="), "{graph}");
+        assert!(!graph.contains("[aid5]"), "{graph}");
+
+        // Soloing an embedded row silences the companion; the caller passes the
+        // mpv track id through the established audition argument.
+        let graph = mix_graph_at_with_segment_solo(&project, 0, &tracks, Some(5), None, 0).unwrap();
+        assert!(!graph.contains("amovie="), "{graph}");
+        assert!(graph.contains("[aid5]"), "{graph}");
+
+        // A removed soloed companion stays silent instead of leaking desktop
+        // audio through a fallback.
+        let mut removed = project.clone();
+        removed.segments[0].audio_tracks[1].removed = true;
+        let graph = mix_graph_at_with_segment_solo(&removed, 0, &tracks, None, Some(1000), 0)
+            .expect("removed companion solo keeps a silent graph");
+        assert!(!graph.contains("amovie="), "{graph}");
+        assert!(graph.contains("volume=0.00000000"), "{graph}");
     }
 
     #[test]

@@ -1,20 +1,24 @@
 use super::icons;
 use super::theme;
 use super::*;
-use crate::app::{UploadView, format_bytes};
+use crate::app::{ExportDisposition, UploadView, format_bytes};
 use app_update::{InstallMode, UpdateStatus};
 use eframe::egui::vec2;
 use noisetoggle_clip_studio::media_install;
+use noisetoggle_clip_studio::queue::JobStage;
 use noisetoggle_clip_studio::updates;
 use std::path::PathBuf;
 
 const SETTINGS_CATEGORY_ID: &str = "clip-studio-settings-category";
 const SETTINGS_CONTENT_WIDTH: f32 = 640.0;
-const UPLOAD_STATE_WIDTH: f32 = 236.0;
+const UPLOAD_STATE_WIDTH: f32 = 260.0;
+const CLEANUP_CONFIRM_ID: &str = "clip-studio-cleanup-retained";
+const CLEAR_HISTORY_CONFIRM_ID: &str = "clip-studio-clear-history";
 
 // ------------------------------------------------------------------ uploads --
 
 pub(super) fn uploads(studio: &mut Studio, context: &egui::Context) {
+    upload_confirmations(studio, context);
     egui::CentralPanel::default()
         .frame(
             Frame::new()
@@ -40,19 +44,27 @@ pub(super) fn uploads(studio: &mut Studio, context: &egui::Context) {
                     }
                     ui.label(theme::small_text(summary));
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    upload_page_actions(studio, ui, context);
+                });
             });
             ui.add_space(2.0);
             ui.label(theme::small_text(
-                "Fireshare transfers and server-side processing.",
+                "Rendering, Fireshare transfers and server-side processing.",
             ));
             ui.add_space(theme::S4);
+
+            if let Some(pending) = studio.pending_original_upload.clone() {
+                original_upload_choice(studio, ui, &pending);
+                ui.add_space(theme::S3);
+            }
 
             if jobs.is_empty() {
                 theme::empty_state(
                     ui,
                     icons::CLOUD_ARROW_UP,
                     "No uploads yet",
-                    "Use Export & Share in the editor to upload a clip to Fireshare.",
+                    "Use Export & Share in the editor, or Upload original from the library. Share-only uploads never keep a local copy.",
                     None,
                 );
                 return;
@@ -95,22 +107,173 @@ pub(super) fn uploads(studio: &mut Studio, context: &egui::Context) {
         });
 }
 
+fn upload_page_actions(studio: &mut Studio, ui: &mut egui::Ui, context: &egui::Context) {
+    let retained = studio.retained_export_count();
+    let completed = studio.completed_upload_count();
+    if completed > 0 && theme::ghost_button(ui, "Clear completed").clicked() {
+        let id = egui::Id::new(CLEAR_HISTORY_CONFIRM_ID);
+        context.data_mut(|data| data.insert_temp(id, true));
+    }
+    if retained > 0 {
+        let label = format!(
+            "Clean up retained export{}",
+            if retained == 1 { "" } else { "s" }
+        );
+        if theme::secondary_button(ui, &label).clicked() {
+            let id = egui::Id::new(CLEANUP_CONFIRM_ID);
+            context.data_mut(|data| data.insert_temp(id, true));
+        }
+    }
+}
+
+fn upload_confirmations(studio: &mut Studio, context: &egui::Context) {
+    let cleanup_id = egui::Id::new(CLEANUP_CONFIRM_ID);
+    let cleanup = context
+        .data(|data| data.get_temp::<bool>(cleanup_id))
+        .unwrap_or(false);
+    if cleanup {
+        let retained = studio.retained_export_count();
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Modal::new(cleanup_id.with("modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(theme::dialog_frame())
+            .show(context, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new("Clean up retained exports?")
+                        .font(theme::semibold(18.0))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(theme::muted_text(format!(
+                    "Removes {retained} temporary export{} that Clip Studio created for failed or cancelled uploads. Original recordings, saved exports and microphone files are never touched.",
+                    if retained == 1 { "" } else { "s" }
+                )));
+                ui.add_space(theme::S4);
+                theme::divider(ui);
+                ui.add_space(theme::S2);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::danger_button(ui, "Remove temporary exports").clicked() {
+                        confirm = true;
+                    }
+                    if theme::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            studio.cleanup_retained_exports();
+        }
+        if confirm || cancel || context.input(|input| input.key_pressed(egui::Key::Escape)) {
+            context.data_mut(|data| data.remove::<bool>(cleanup_id));
+            if confirm {
+                context.data_mut(|data| data.remove::<bool>(cleanup_id));
+            }
+        }
+    }
+
+    let clear_id = egui::Id::new(CLEAR_HISTORY_CONFIRM_ID);
+    let clear = context
+        .data(|data| data.get_temp::<bool>(clear_id))
+        .unwrap_or(false);
+    if clear {
+        let completed = studio.completed_upload_count();
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Modal::new(clear_id.with("modal"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(theme::dialog_frame())
+            .show(context, |ui| {
+                ui.set_width(400.0);
+                ui.label(
+                    RichText::new("Clear completed uploads?")
+                        .font(theme::semibold(18.0))
+                        .color(theme::TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(theme::muted_text(format!(
+                    "Removes {completed} completed row{} from the history. Share links stay saved and no files are deleted.",
+                    if completed == 1 { "" } else { "s" }
+                )));
+                ui.add_space(theme::S4);
+                theme::divider(ui);
+                ui.add_space(theme::S2);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::danger_button(ui, "Clear history").clicked() {
+                        confirm = true;
+                    }
+                    if theme::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            studio.clear_completed_uploads();
+        }
+        if confirm || cancel || context.input(|input| input.key_pressed(egui::Key::Escape)) {
+            context.data_mut(|data| data.remove::<bool>(clear_id));
+        }
+    }
+}
+
+fn original_upload_choice(
+    studio: &mut Studio,
+    ui: &mut egui::Ui,
+    pending: &crate::app::PendingOriginalUpload,
+) {
+    Frame::new()
+        .fill(theme::PANEL)
+        .corner_radius(egui::CornerRadius::same(theme::R_LG))
+        .inner_margin(Margin::same(theme::S4 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(theme::icon(icons::MICROPHONE, 16.0).color(theme::TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("Upload “{}”", pending.title))
+                        .font(theme::semibold(theme::SIZE_BODY))
+                        .color(theme::TEXT),
+                );
+            });
+            ui.add_space(theme::S1);
+            ui.label(theme::small_text(format!(
+                "A separate microphone recording was found: {}",
+                pending
+                    .companion
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| pending.companion.display().to_string())
+            )));
+            ui.add_space(theme::S2);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Upload original video only").clicked() {
+                    studio.confirm_original_upload_without_microphone();
+                }
+                if theme::secondary_button(ui, "Upload with microphone").clicked() {
+                    studio.confirm_original_upload_with_microphone();
+                }
+                if theme::ghost_button(ui, "Cancel").clicked() {
+                    studio.cancel_original_upload_choice();
+                }
+            });
+            ui.add_space(theme::S1);
+            ui.label(theme::small_text(
+                "Video only uploads the recording unchanged; the microphone file is not included. Upload with microphone creates a temporary combined copy once the combined-export update is available.",
+            ));
+        });
+}
+
 fn upload_row(studio: &mut Studio, ui: &mut egui::Ui, job: &UploadView, clip_id: Option<&str>) {
     let thumbnail = clip_id
         .and_then(|id| studio.thumbnails.get(id))
         .and_then(|slot| slot.texture.clone());
-    let share_url = studio
-        .upload_jobs
-        .iter()
-        .find(|queued| queued.id.as_str() == job.id)
-        .and_then(|queued| queued.share_url.clone());
-    let meta = upload_meta(job);
-    let row_height = 56.0;
+    let row_height = 66.0;
     let text_width = (ui.available_width() - UPLOAD_STATE_WIDTH - 96.0).max(140.0);
 
     ui.horizontal(|ui| {
         ui.set_min_height(row_height);
-        upload_thumbnail(ui, thumbnail, vec2(64.0, 36.0));
+        upload_thumbnail(ui, thumbnail, vec2(72.0, 40.0));
         ui.add_space(theme::S3);
         ui.allocate_ui_with_layout(
             vec2(text_width, row_height),
@@ -126,8 +289,29 @@ fn upload_row(studio: &mut Studio, ui: &mut egui::Ui, job: &UploadView, clip_id:
                     .truncate(),
                 );
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(theme::small_text(meta)).truncate())
+                let mut meta = job.delivery.label().to_owned();
+                if let Some(disposition) = job.export_disposition {
+                    meta.push_str(match disposition {
+                        ExportDisposition::Kept => " · Export kept",
+                        ExportDisposition::Removed => " · Export removed",
+                    });
+                }
+                ui.add(egui::Label::new(theme::small_text(meta)).truncate());
+                ui.add_space(2.0);
+                let detail_style = if job.error.is_some() {
+                    theme::small_text(job.detail.as_str()).color(theme::DANGER)
+                } else {
+                    theme::small_text(job.detail.as_str())
+                };
+                ui.add(egui::Label::new(detail_style).truncate())
                     .on_hover_text(job.detail.as_str());
+                if let Some(warning) = &job.cleanup_warning {
+                    ui.add(
+                        egui::Label::new(theme::small_text(warning.as_str()).color(theme::WARNING))
+                            .truncate(),
+                    )
+                    .on_hover_text(warning.as_str());
+                }
             },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -141,7 +325,7 @@ fn upload_row(studio: &mut Studio, ui: &mut egui::Ui, job: &UploadView, clip_id:
                     });
                     ui.add_space(theme::S1);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        upload_actions(studio, ui, job, share_url.as_deref());
+                        upload_actions(studio, ui, job);
                     });
                 },
             );
@@ -150,18 +334,6 @@ fn upload_row(studio: &mut Studio, ui: &mut egui::Ui, job: &UploadView, clip_id:
     ui.add_space(theme::S2);
     theme::divider(ui);
     ui.add_space(theme::S2);
-}
-
-fn upload_meta(job: &UploadView) -> String {
-    match job.status.as_str() {
-        "uploading" | "pending" => job.detail.clone(),
-        "processing" => "Server is preparing the share link.".to_owned(),
-        "completed" => job.detail.clone(),
-        "failed" => "Upload failed.".to_owned(),
-        "paused" => "Paused. Resume when the server is ready.".to_owned(),
-        "canceled" => "Canceled. Retry queues the upload again.".to_owned(),
-        _ => job.status.clone(),
-    }
 }
 
 fn upload_thumbnail(ui: &mut egui::Ui, texture: Option<egui::TextureHandle>, size: Vec2) {
@@ -187,77 +359,120 @@ fn upload_thumbnail(ui: &mut egui::Ui, texture: Option<egui::TextureHandle>, siz
 }
 
 fn upload_state(ui: &mut egui::Ui, job: &UploadView) {
-    match job.status.as_str() {
-        "uploading" => {
-            ui.label(theme::small_text(format!(
-                "{:.0}%",
-                (job.fraction * 100.0).clamp(0.0, 100.0)
-            )));
-            theme::progress_bar(ui, job.fraction, 118.0);
-        }
-        "processing" => {
-            ui.label(theme::small_text("Processing"));
-            theme::spinner(ui, 14.0);
-        }
-        "completed" => status_line(ui, icons::CHECK_CIRCLE, theme::SUCCESS, "Ready"),
-        "failed" => {
-            ui.add(
-                egui::Label::new(theme::small_text(job.detail.as_str()).color(theme::DANGER))
-                    .truncate(),
-            )
-            .on_hover_text(job.detail.as_str());
+    let label = job.stage_label;
+    let paused = label == "Paused";
+    let color = match job.stage {
+        JobStage::Completed => theme::SUCCESS,
+        JobStage::Failed => theme::DANGER,
+        JobStage::Cancelled => theme::TEXT_MUTED,
+        _ => theme::TEXT_MUTED,
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).font(theme::small()).color(color));
+        if job.stage == JobStage::Completed {
+            ui.label(theme::icon(icons::CHECK_CIRCLE, 14.0).color(theme::SUCCESS));
+        } else if job.stage == JobStage::Failed {
             ui.label(theme::icon(icons::WARNING_CIRCLE, 14.0).color(theme::DANGER));
+        } else if job.stage == JobStage::Cancelled {
+            ui.label(theme::icon(icons::PROHIBIT, 14.0).color(theme::TEXT_MUTED));
+        } else if job.stage.is_active() && !paused {
+            theme::spinner(ui, 13.0);
         }
-        "paused" => status_line(ui, icons::PAUSE, theme::TEXT_MUTED, "Paused"),
-        "canceled" => status_line(ui, icons::PROHIBIT, theme::TEXT_MUTED, "Canceled"),
-        _ => status_line(ui, icons::CLOCK, theme::TEXT_MUTED, "Queued"),
+    });
+    if job.stage == JobStage::Uploading {
+        if job.indeterminate {
+            ui.horizontal(|ui| {
+                theme::spinner(ui, 12.0);
+                ui.label(theme::small_text("Waiting for size"));
+            });
+        } else {
+            let percent = job.fraction * 100.0;
+            ui.horizontal(|ui| {
+                theme::progress_bar(ui, job.fraction, 132.0);
+                ui.label(theme::small_text(format!("{percent:.0}%")));
+            });
+            ui.label(theme::small_text(format!(
+                "{:.1} / {:.1} MB{}",
+                job.bytes_sent as f64 / 1_048_576.0,
+                job.total_bytes as f64 / 1_048_576.0,
+                job.speed_bps.map_or(String::new(), |speed| format!(
+                    " · {}/s",
+                    format_bytes(speed)
+                )),
+            )));
+        }
+    } else if job.stage == JobStage::Rendering {
+        let percent = job.fraction * 100.0;
+        ui.horizontal(|ui| {
+            theme::progress_bar(ui, job.fraction, 132.0);
+            ui.label(theme::small_text(format!("{percent:.0}%")));
+        });
+    } else if job.stage == JobStage::Waiting {
+        ui.label(theme::small_text("Server is processing"));
+    } else if job.stage == JobStage::Preparing {
+        ui.horizontal(|ui| {
+            theme::spinner(ui, 12.0);
+            ui.label(theme::small_text("Preparing upload"));
+        });
+    } else if job.stage == JobStage::Queued {
+        ui.label(theme::small_text("Queued"));
     }
 }
 
-fn status_line(ui: &mut egui::Ui, glyph: &str, color: Color32, label: &str) {
-    ui.label(theme::small_text(label));
-    ui.label(theme::icon(glyph, 14.0).color(color));
-}
-
-fn upload_actions(
-    studio: &mut Studio,
-    ui: &mut egui::Ui,
-    job: &UploadView,
-    share_url: Option<&str>,
-) {
+fn upload_actions(studio: &mut Studio, ui: &mut egui::Ui, job: &UploadView) {
     if job.can_cancel && theme::icon_button(ui, icons::X, "Cancel upload").clicked() {
         studio.cancel_upload_id(&job.id);
     }
-    if let Some(link) = share_url {
-        if theme::icon_button(ui, icons::ARROW_SQUARE_OUT, "Open link").clicked() {
-            open_external_link(link);
-        }
-        if theme::icon_button(ui, icons::COPY, "Copy link").clicked() {
-            ui.ctx().copy_text(link.to_owned());
-        }
-        let more = theme::icon_button(ui, icons::DOTS_THREE, "Share link options");
-        egui::Popup::menu(&more).width(210.0).show(|ui| {
-            ui.set_min_width(210.0);
-            if theme::menu_item(ui, Some(icons::COPY), "Copy title", None).clicked() {
-                ui.ctx().copy_text(job.title.clone());
+    let more = theme::icon_button(ui, icons::DOTS_THREE, "Upload options");
+    egui::Popup::menu(&more).width(230.0).show(|ui| {
+        ui.set_min_width(230.0);
+        if let Some(link) = &job.share_url {
+            if theme::menu_item(ui, Some(icons::COPY), "Copy link", None).clicked() {
+                ui.ctx().copy_text(link.clone());
+            }
+            if theme::menu_item(ui, Some(icons::ARROW_SQUARE_OUT), "Open link", None).clicked() {
+                open_external_link(link);
             }
             if theme::menu_item(ui, Some(icons::COPY), "Copy title + link", None).clicked() {
                 ui.ctx().copy_text(format!("{}\n{link}", job.title));
             }
-            if theme::menu_item(ui, Some(icons::COPY), "Copy details", None).clicked() {
-                ui.ctx()
-                    .copy_text(format!("{}\nShared clip\n{link}", job.title));
-            }
-        });
+        }
+        if job.can_reveal
+            && theme::menu_item(ui, Some(icons::FOLDER_OPEN), "Reveal retained export", None)
+                .clicked()
+        {
+            studio.reveal_retained_export(&job.id);
+        }
+        if job.can_retry
+            && theme::menu_item(ui, Some(icons::ARROWS_CLOCKWISE), "Retry upload", None).clicked()
+        {
+            studio.retry_upload_id(&job.id);
+        }
+        if job.can_pause && theme::menu_item(ui, Some(icons::PAUSE), "Pause upload", None).clicked()
+        {
+            studio.pause_upload_id(&job.id);
+        }
+        if job.can_resume
+            && theme::menu_item(ui, Some(icons::PLAY), "Resume upload", None).clicked()
+        {
+            studio.resume_upload_id(&job.id);
+        }
+    });
+    if job.share_url.is_some()
+        && theme::icon_button(ui, icons::ARROW_SQUARE_OUT, "Open link").clicked()
+        && let Some(link) = &job.share_url
+    {
+        open_external_link(link);
     }
     if job.can_retry && theme::icon_button(ui, icons::ARROWS_CLOCKWISE, "Retry upload").clicked() {
         studio.retry_upload_id(&job.id);
     }
-    if job.can_pause && theme::icon_button(ui, icons::PAUSE, "Pause upload").clicked() {
-        studio.pause_upload_id(&job.id);
-    }
-    if job.can_resume && theme::icon_button(ui, icons::PLAY, "Resume upload").clicked() {
-        studio.resume_upload_id(&job.id);
+    if let Some(disposition) = job.export_disposition {
+        let (glyph, color) = match disposition {
+            ExportDisposition::Kept => (icons::CLOUD_CHECK, theme::WARNING),
+            ExportDisposition::Removed => (icons::CLOUD_CHECK, theme::SUCCESS),
+        };
+        ui.label(theme::icon(glyph, 14.0).color(color));
     }
 }
 

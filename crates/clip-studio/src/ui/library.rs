@@ -30,6 +30,11 @@ pub(super) fn library(studio: &mut Studio, context: &egui::Context) {
                 .inner_margin(Margin::symmetric(16, 14)),
         )
         .show(context, |ui| {
+            if studio.scope == LibraryScope::Projects {
+                super::projects::projects_panel(studio, ui);
+                return;
+            }
+
             library_toolbar(studio, ui);
             ui.add_space(10.0);
             theme::divider(ui);
@@ -46,6 +51,7 @@ pub(super) fn library(studio: &mut Studio, context: &egui::Context) {
                 LibraryLayout::List => virtual_list(studio, ui, &clips),
             }
         });
+    super::projects::pending_dialogs(studio, context);
 }
 
 // ------------------------------------------------------------------ sidebar
@@ -65,6 +71,7 @@ fn library_sidebar(studio: &mut Studio, context: &egui::Context) {
             let total = studio.catalog_status.total;
             let favorites = studio.catalog_status.favorites;
             let shared = studio.catalog_status.shared;
+            let projects = super::projects::project_count(studio, ui.ctx());
             sidebar_scope_row(
                 ui,
                 studio,
@@ -96,6 +103,14 @@ fn library_sidebar(studio: &mut Studio, context: &egui::Context) {
                 icons::CLOUD_CHECK,
                 "Shared",
                 Some(shared),
+            );
+            sidebar_scope_row(
+                ui,
+                studio,
+                LibraryScope::Projects,
+                icons::PENCIL_SIMPLE,
+                "Projects",
+                Some(projects),
             );
 
             ui.add_space(14.0);
@@ -144,7 +159,12 @@ fn sidebar_scope_row(
     let response = sidebar_row(ui, glyph, label, count, selected, true);
     if response.clicked() || response_activated(ui, &response) {
         studio.scope = scope;
-        apply_filters_now(studio, ui.ctx());
+        // The Projects scope reads drafts, not the library page.
+        if scope != LibraryScope::Projects {
+            apply_filters_now(studio, ui.ctx());
+        } else {
+            studio.selected = None;
+        }
     }
 }
 
@@ -321,6 +341,17 @@ fn toolbar_controls(studio: &mut Studio, ui: &mut egui::Ui, search_width: f32) {
                 .clicked()
             {
                 studio.load_more_library();
+                acted = true;
+            }
+            if theme::menu_item(
+                ui,
+                Some(icons::ARROW_CLOCKWISE),
+                "Show removed recordings…",
+                None,
+            )
+            .clicked()
+            {
+                studio.open_removed_recordings();
                 acted = true;
             }
             if acted {
@@ -582,6 +613,9 @@ fn clip_card(studio: &mut Studio, ui: &mut egui::Ui, clip: &Clip, width: f32) {
                 if is_uploaded(clip) {
                     paint_upload_badge(ui, thumb);
                 }
+                if super::projects::clip_has_saved_edit(studio, ui.ctx(), &clip.id) {
+                    paint_edited_badge(ui, thumb);
+                }
                 let favorite = favorite_overlay(ui, clip, thumb, hovered);
                 favorite_rect = Some(favorite.rect);
                 favorite_clicked = favorite.clicked();
@@ -714,6 +748,9 @@ fn clip_list_row(studio: &mut Studio, ui: &mut egui::Ui, clip: &Clip) {
                     let favorite = favorite_button(ui, clip.favorite);
                     favorite_rect = Some(favorite.rect);
                     favorite_clicked = favorite.clicked();
+                    if super::projects::clip_has_saved_edit(studio, ui.ctx(), &clip.id) {
+                        theme::badge(ui, "Edited", theme::TEXT_MUTED);
+                    }
                     if !compact {
                         ui.label(
                             RichText::new(format_bytes(clip.size_bytes))
@@ -893,6 +930,25 @@ fn paint_upload_badge(ui: &egui::Ui, thumb: egui::Rect) {
         icons::CLOUD_CHECK,
         13.0,
         theme::SUCCESS,
+    );
+}
+
+/// Small "Edited" chip for a recording that has a meaningful saved draft.
+fn paint_edited_badge(ui: &egui::Ui, thumb: egui::Rect) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Edited".to_owned(), theme::small(), theme::TEXT);
+    let size = vec2(galley.size().x + 12.0, 18.0);
+    let rect = egui::Rect::from_min_size(pos2(thumb.left() + 6.0, thumb.top() + 6.0), size);
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(theme::R_SM),
+        Color32::from_black_alpha(150),
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        theme::TEXT,
     );
 }
 
@@ -1292,7 +1348,7 @@ fn inspector_actions_menu(ui: &mut egui::Ui, studio: &mut Studio, clip: &Clip) {
         ui.set_min_width(220.0);
         let mut acted = false;
         if theme::menu_item(ui, Some(icons::FOLDER_OPEN), "Reveal in Explorer", None).clicked() {
-            reveal_in_explorer(clip);
+            reveal_in_explorer(studio, clip);
             acted = true;
         }
         if theme::menu_item(ui, Some(PENCIL), "Rename…", None).clicked() {
@@ -1304,8 +1360,8 @@ fn inspector_actions_menu(ui: &mut egui::Ui, studio: &mut Studio, clip: &Clip) {
             acted = true;
         }
         theme::divider(ui);
-        if theme::menu_item_danger(ui, Some(icons::TRASH), "Delete…").clicked() {
-            studio.confirm_delete = Some(clip.id.clone());
+        if theme::menu_item_danger(ui, Some(icons::TRASH), "Remove or delete…").clicked() {
+            studio.begin_delete(&clip.id);
             acted = true;
         }
         if acted {
@@ -1397,7 +1453,7 @@ fn clip_context_menu(studio: &mut Studio, clip: &Clip, ui: &mut egui::Ui) {
         studio.open_editor(&clip.id);
     }
     if menu_action(ui, Some(icons::INFO), "Open details") {
-        studio.select_clip(&clip.id);
+        studio.open_details(&clip.id);
     }
     if menu_action(ui, Some(icons::SCISSORS), "Quick Trim") {
         open_quick_trim(studio, clip, ui);
@@ -1415,7 +1471,7 @@ fn clip_context_menu(studio: &mut Studio, clip: &Clip, ui: &mut egui::Ui) {
     }
     theme::divider(ui);
     if menu_action(ui, Some(icons::FOLDER_OPEN), "Reveal in Explorer") {
-        reveal_in_explorer(clip);
+        reveal_in_explorer(studio, clip);
     }
     if menu_action(ui, Some(PENCIL), "Rename…") {
         studio.begin_rename(&clip.id);
@@ -1438,9 +1494,10 @@ fn clip_context_menu(studio: &mut Studio, clip: &Clip, ui: &mut egui::Ui) {
             open_external_link(url);
         }
     }
+    super::projects::project_menu_items(studio, clip, ui);
     theme::divider(ui);
-    if theme::menu_item_danger(ui, Some(icons::TRASH), "Delete…").clicked() {
-        studio.confirm_delete = Some(clip.id.clone());
+    if theme::menu_item_danger(ui, Some(icons::TRASH), "Remove or delete…").clicked() {
+        studio.begin_delete(&clip.id);
         ui.close();
     }
 }
@@ -1473,12 +1530,54 @@ fn route_favorite_click(
                 .is_some_and(|(rect, position)| rect.expand(2.0).contains(position)))
 }
 
-fn reveal_in_explorer(clip: &Clip) {
-    if let Some(parent) = clip.path.parent() {
+/// Reveals the recording in Explorer with the file selected. The catalog
+/// resolver re-checks the disk first, so a stale stored status cannot make this
+/// fall back to the folder while the file is present.
+fn reveal_in_explorer(studio: &Studio, clip: &Clip) {
+    let resolved = studio
+        .catalog
+        .resolve_source(&clip.id)
+        .ok()
+        .filter(|source| source.exists)
+        .map(|source| source.path);
+    let target = resolved.or_else(|| clip.path.is_file().then(|| clip.path.clone()));
+    let Some(target) = target else {
+        if let Some(parent) = clip.path.parent() {
+            spawn_explorer(parent);
+        }
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let plain = plain_explorer_path(&target);
+        // Explorer expects the selection switch and path as one raw argument.
         let _ = std::process::Command::new("explorer.exe")
-            .arg(parent)
+            .raw_arg(format!("/select,\"{}\"", plain.to_string_lossy()))
             .spawn();
     }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = target.parent() {
+            spawn_explorer(parent);
+        }
+    }
+}
+
+fn spawn_explorer(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+}
+
+/// Explorer cannot select a path written with the `\\?\` extended prefix.
+fn plain_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
+        return std::path::PathBuf::from(format!("\\\\{unc}"));
+    }
+    if let Some(plain) = text.strip_prefix("\\\\?\\") {
+        return std::path::PathBuf::from(plain);
+    }
+    path.to_path_buf()
 }
 
 fn share_details(clip: &Clip, url: &str) -> String {

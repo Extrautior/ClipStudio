@@ -10,6 +10,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,231 @@ impl fmt::Display for UploadStatus {
     }
 }
 
+/// What the user asked to have happen with the rendered clip.
+///
+/// `ShareOnly` renders into a managed temporary directory; that copy is owned
+/// by the job and is removed after FireShare confirms the upload. The other
+/// options never delete a file the user asked to keep.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOption {
+    /// Export to the user's output folder. Nothing is uploaded.
+    SaveToDisk,
+    /// Export to the output folder and upload the export.
+    #[default]
+    SaveAndShare,
+    /// Render a temporary export, upload it, and remove the generated copy.
+    ShareOnly,
+    /// Upload the recording's own file without rendering an export.
+    UploadOriginal,
+}
+
+impl DeliveryOption {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SaveToDisk => "save_to_disk",
+            Self::SaveAndShare => "save_and_share",
+            Self::ShareOnly => "share_only",
+            Self::UploadOriginal => "upload_original",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "save_to_disk" => Ok(Self::SaveToDisk),
+            "save_and_share" => Ok(Self::SaveAndShare),
+            "share_only" => Ok(Self::ShareOnly),
+            "upload_original" => Ok(Self::UploadOriginal),
+            other => bail!("Unknown persisted delivery option {other:?}"),
+        }
+    }
+
+    /// Short label used by the Uploads screen and the export dialog.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SaveToDisk => "Saved to disk",
+            Self::SaveAndShare => "Saved and shared",
+            Self::ShareOnly => "Shared · no local copy",
+            Self::UploadOriginal => "Original uploaded",
+        }
+    }
+
+    pub fn is_share(self) -> bool {
+        matches!(self, Self::SaveAndShare | Self::ShareOnly)
+    }
+
+    pub fn is_upload(self) -> bool {
+        self != Self::SaveToDisk
+    }
+
+    /// `ShareOnly` renders into a temporary export directory owned by the job.
+    pub fn uses_owned_export(self) -> bool {
+        self == Self::ShareOnly
+    }
+}
+
+impl fmt::Display for DeliveryOption {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Precise phase of a job, finer than [`UploadStatus`].
+///
+/// Rendering is persisted so a restart can report an interrupted render
+/// instead of silently losing the row. The worker only processes rows whose
+/// status is active and whose `next_attempt_at` has arrived, so a rendering
+/// row (status `pending`, stage `rendering`, far-future wake) is never uploaded.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStage {
+    #[default]
+    Queued,
+    Rendering,
+    Preparing,
+    Uploading,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Rendering => "rendering",
+            Self::Preparing => "preparing",
+            Self::Uploading => "uploading",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "rendering" => Ok(Self::Rendering),
+            "preparing" => Ok(Self::Preparing),
+            "uploading" => Ok(Self::Uploading),
+            "waiting" => Ok(Self::Waiting),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            other => bail!("Unknown persisted job stage {other:?}"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Rendering => "Rendering",
+            Self::Preparing => "Preparing upload",
+            Self::Uploading => "Uploading",
+            Self::Waiting => "Waiting for server",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Rendering | Self::Preparing | Self::Uploading | Self::Waiting
+        )
+    }
+}
+
+impl fmt::Display for JobStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Live, in-memory transfer counters for one job.
+///
+/// The transport updates `uploaded` as the request body reader is consumed,
+/// so this reflects bytes handed to the socket rather than a planned total.
+/// It is deliberately not persisted: after a restart the durable
+/// `uploaded_bytes` from the last confirmed chunk is used instead.
+#[derive(Debug)]
+pub struct LiveProgress {
+    uploaded: Arc<AtomicU64>,
+    total: AtomicU64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl LiveProgress {
+    fn new(total: u64) -> Self {
+        Self {
+            uploaded: Arc::new(AtomicU64::new(0)),
+            total: AtomicU64::new(total),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn snapshot(&self) -> LiveProgressSnapshot {
+        LiveProgressSnapshot {
+            uploaded_bytes: self.uploaded.load(Ordering::Acquire),
+            total_bytes: self.total.load(Ordering::Acquire),
+            cancelled: self.cancelled.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn reset(&self, total: u64) {
+        self.total.store(total, Ordering::Release);
+        self.uploaded.store(0, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveProgressSnapshot {
+    pub uploaded_bytes: u64,
+    pub total_bytes: u64,
+    pub cancelled: bool,
+}
+
+/// Sink handed to an [`UploadTransport`] so a blocking transfer can report
+/// how many body bytes it has actually written.
+#[derive(Clone, Debug)]
+pub struct ProgressSink {
+    uploaded: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    base: u64,
+}
+
+impl ProgressSink {
+    fn new(progress: &Arc<LiveProgress>, base: u64) -> Self {
+        Self {
+            uploaded: Arc::clone(&progress.uploaded),
+            cancel: Arc::clone(&progress.cancelled),
+            base,
+        }
+    }
+
+    /// Records the cumulative body bytes consumed for this transfer step.
+    pub fn report(&self, step_bytes: u64) {
+        self.uploaded
+            .store(self.base.saturating_add(step_bytes), Ordering::Release);
+    }
+
+    /// Shared with the live entry so cancellation aborts the reader.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
 /// How the current source is sent to FireShare.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +371,9 @@ pub struct UploadRequest {
     /// Original recording time in Unix milliseconds.  The file's modified
     /// time is used when this is absent.
     pub last_modified_ms: Option<i64>,
+    /// What the user asked to do with the rendered or original source.
+    #[serde(default)]
+    pub delivery: DeliveryOption,
 }
 
 impl UploadRequest {
@@ -158,7 +387,13 @@ impl UploadRequest {
             game: None,
             tag_ids: Vec::new(),
             last_modified_ms: None,
+            delivery: DeliveryOption::default(),
         }
+    }
+
+    pub fn with_delivery(mut self, delivery: DeliveryOption) -> Self {
+        self.delivery = delivery;
+        self
     }
 
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
@@ -170,6 +405,25 @@ impl UploadRequest {
         self.folder = Some(folder.into());
         self
     }
+}
+
+/// Parameters for a job created before its export has been rendered.
+#[derive(Clone, Debug)]
+pub struct RenderUploadRequest {
+    /// Destination the exporter will write, and the source the worker uploads
+    /// once [`UploadQueue::settle_render`] records the final path.
+    pub planned_path: PathBuf,
+    pub source_clip_id: Option<String>,
+    pub title: Option<String>,
+    pub folder: Option<String>,
+    pub game_id: Option<i64>,
+    pub game: Option<String>,
+    pub tag_ids: Vec<i64>,
+    pub last_modified_ms: Option<i64>,
+    pub delivery: DeliveryOption,
+    /// The planned path is a temporary export created and owned by this job,
+    /// so it may be removed after a confirmed upload (or on failure).
+    pub owned: bool,
 }
 
 /// Durable checkpoint for a FireShare chunk set.
@@ -222,6 +476,21 @@ pub struct UploadJob {
     pub upload_started_at: Option<DateTime<Utc>>,
     pub accepted_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Durable phase, finer than [`UploadStatus`].
+    pub stage: JobStage,
+    /// Delivery option selected when the job was created.
+    pub delivery: DeliveryOption,
+    /// A temporary export created by this job and owned (and therefore
+    /// removable) by it. Never a user-selected file.
+    pub owned_export_path: Option<PathBuf>,
+    /// Size recorded when the owned export was finalized, used to verify the
+    /// file before any deletion.
+    pub owned_export_size: u64,
+    /// The owned export still exists after a failure, cancellation, or a
+    /// cleanup that could not run.
+    pub owned_export_retained: bool,
+    /// Cleanup failure reported after an otherwise successful upload.
+    pub cleanup_warning: Option<String>,
 }
 
 impl UploadJob {
@@ -267,6 +536,33 @@ impl QueueMetrics {
     }
 }
 
+/// An owned temporary export still on disk after a failed or cancelled job.
+#[derive(Clone, Debug)]
+pub struct RetainedExport {
+    pub job_id: JobId,
+    pub path: PathBuf,
+    pub size: u64,
+    pub status: UploadStatus,
+    pub title: String,
+}
+
+/// Result of cleaning up owned temporary exports.
+#[derive(Clone, Debug, Default)]
+pub struct CleanupReport {
+    pub removed: Vec<PathBuf>,
+    pub skipped: Vec<(PathBuf, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// A share link persisted in `upload_shares`, independent of its job row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedShare {
+    pub video_id: String,
+    pub url: String,
+    pub title: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// State-change notification.  Notifications are persisted so a newly opened
 /// window can reconstruct recent upload activity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,6 +578,8 @@ pub enum NotificationKind {
     DuplicateReused,
     Failed,
     CheckpointExpired,
+    /// A render or upload was still marked active when Clip Studio started.
+    Interrupted,
 }
 
 impl NotificationKind {
@@ -298,6 +596,7 @@ impl NotificationKind {
             Self::DuplicateReused => "duplicate_reused",
             Self::Failed => "failed",
             Self::CheckpointExpired => "checkpoint_expired",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -314,6 +613,7 @@ impl NotificationKind {
             "duplicate_reused" => Ok(Self::DuplicateReused),
             "failed" => Ok(Self::Failed),
             "checkpoint_expired" => Ok(Self::CheckpointExpired),
+            "interrupted" => Ok(Self::Interrupted),
             other => bail!("Unknown persisted upload notification {other:?}"),
         }
     }
@@ -390,6 +690,8 @@ pub enum TransportFailureKind {
     /// FireShare discarded the chunk set or reassembly failed.  A fresh upload
     /// identifier is required.
     RestartRequired,
+    /// The user cancelled the job while the request body was in flight.
+    Cancelled,
 }
 
 /// Errors crossing the transport boundary must already be safe to show and
@@ -420,6 +722,13 @@ impl TransportError {
 
     pub fn restart_required(message: impl Into<String>) -> Self {
         Self::new(TransportFailureKind::RestartRequired, message)
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(
+            TransportFailureKind::Cancelled,
+            "The transfer was cancelled",
+        )
     }
 
     pub fn with_retry_after(mut self, delay: Duration) -> Self {
@@ -453,6 +762,7 @@ pub trait UploadTransport: Send + Sync + 'static {
         &self,
         source: &UploadSource,
         metadata: &UploadMetadata,
+        progress: &ProgressSink,
     ) -> std::result::Result<UploadOutcome, TransportError>;
 
     fn upload_chunk(
@@ -460,6 +770,7 @@ pub trait UploadTransport: Send + Sync + 'static {
         source: &UploadSource,
         metadata: &UploadMetadata,
         chunk: &UploadChunk,
+        progress: &ProgressSink,
     ) -> std::result::Result<ChunkOutcome, TransportError>;
 }
 
@@ -535,14 +846,24 @@ impl UploadTransport for FireshareUploadTransport {
         &self,
         source: &UploadSource,
         metadata: &UploadMetadata,
+        progress: &ProgressSink,
     ) -> std::result::Result<UploadOutcome, TransportError> {
         self.pace(source.file_size);
         let identity = MediaHash::new(&source.video_id).map_err(map_fireshare_error)?;
         let metadata = fireshare_metadata(metadata)?;
+        let report = progress.clone();
+        let cancel = progress.cancel_flag();
         self.client
-            .upload_file_with_identity(&source.path, MediaKind::Video, metadata, identity)
+            .upload_file_with_progress(
+                &source.path,
+                MediaKind::Video,
+                metadata,
+                identity,
+                Arc::new(move |sent| report.report(sent)),
+                cancel,
+            )
             .map(outcome_from_fireshare)
-            .map_err(map_fireshare_error)
+            .map_err(|error| map_fireshare_error_with_cancel(error, progress))
     }
 
     fn upload_chunk(
@@ -550,6 +871,7 @@ impl UploadTransport for FireshareUploadTransport {
         source: &UploadSource,
         metadata: &UploadMetadata,
         chunk: &UploadChunk,
+        progress: &ProgressSink,
     ) -> std::result::Result<ChunkOutcome, TransportError> {
         self.pace(u64::from(chunk.length));
         let plan = ChunkPlan::new(&source.path, chunk.chunk_size, chunk.upload_id.clone())
@@ -566,8 +888,17 @@ impl UploadTransport for FireshareUploadTransport {
             ));
         }
         let metadata = fireshare_metadata(metadata)?;
+        let report = progress.clone();
+        let cancel = progress.cancel_flag();
         self.client
-            .upload_chunk(&plan, chunk.part, bytes, &metadata)
+            .upload_chunk_with_progress(
+                &plan,
+                chunk.part,
+                bytes,
+                &metadata,
+                Arc::new(move |sent| report.report(sent)),
+                cancel,
+            )
             .map(|outcome| match outcome {
                 FireShareChunkOutcome::Partial(progress) => ChunkOutcome::Partial {
                     received: progress.received,
@@ -577,7 +908,7 @@ impl UploadTransport for FireshareUploadTransport {
                     ChunkOutcome::Complete(outcome_from_fireshare(outcome))
                 }
             })
-            .map_err(map_fireshare_error)
+            .map_err(|error| map_fireshare_error_with_cancel(error, progress))
     }
 }
 
@@ -631,6 +962,7 @@ fn remote_from_existing(media: ExistingMedia) -> RemoteShare {
 fn map_fireshare_error(error: FireshareError) -> TransportError {
     let kind = match &error {
         FireshareError::ChunkSetLost { .. } => TransportFailureKind::RestartRequired,
+        FireshareError::Cancelled => TransportFailureKind::Cancelled,
         FireshareError::Http {
             status: 500,
             message: Some(message),
@@ -647,6 +979,19 @@ fn map_fireshare_error(error: FireshareError) -> TransportError {
         message: error.to_string(),
         retry_after,
     }
+}
+
+/// A reader abort raises a transport error; the live cancellation flag is the
+/// authoritative signal, so a cancelled transfer is never mistaken for a
+/// transient network failure.
+fn map_fireshare_error_with_cancel(
+    error: FireshareError,
+    progress: &ProgressSink,
+) -> TransportError {
+    if progress.is_cancelled() || matches!(error, FireshareError::Cancelled) {
+        return TransportError::cancelled();
+    }
+    map_fireshare_error(error)
 }
 
 /// Queue behavior that is safe to tune without changing the database schema.
@@ -668,6 +1013,9 @@ pub struct UploadQueueConfig {
     pub processing_timeout: Duration,
     pub notification_limit: usize,
     pub idle_wait: Duration,
+    /// Root of the managed temporary export directories. A job owns
+    /// `<root>/<job-id>/<file>`; nothing outside it is ever deleted.
+    pub temp_export_root: Option<PathBuf>,
 }
 
 impl UploadQueueConfig {
@@ -686,6 +1034,7 @@ impl UploadQueueConfig {
             processing_timeout: Duration::from_secs(60 * 60),
             notification_limit: 1_000,
             idle_wait: Duration::from_secs(60),
+            temp_export_root: None,
         }
     }
 
@@ -733,6 +1082,9 @@ struct Shared {
     wake_state: Mutex<bool>,
     wake: Condvar,
     subscribers: Mutex<Vec<mpsc::SyncSender<UploadNotification>>>,
+    /// Live byte counters for active transfers, keyed by job id. Never
+    /// persisted; cleared when a job settles.
+    live: Mutex<HashMap<String, Arc<LiveProgress>>>,
 }
 
 struct QueueRuntime {
@@ -758,6 +1110,31 @@ impl Shared {
 
     fn upload_transport(&self) -> Arc<dyn UploadTransport> {
         Arc::clone(&self.runtime().transport)
+    }
+
+    fn live_entry(&self, id: &JobId) -> Option<Arc<LiveProgress>> {
+        recover_lock(&self.live).get(id.as_str()).cloned()
+    }
+
+    fn ensure_live(&self, id: &JobId, total: u64) -> Arc<LiveProgress> {
+        let mut live = recover_lock(&self.live);
+        live.entry(id.as_str().to_owned())
+            .or_insert_with(|| Arc::new(LiveProgress::new(total)))
+            .clone()
+    }
+
+    fn clear_live(&self, id: &JobId) {
+        recover_lock(&self.live).remove(id.as_str());
+    }
+
+    fn cancel_live(&self, id: &JobId) {
+        if let Some(entry) = self.live_entry(id) {
+            entry.cancel();
+        }
+    }
+
+    fn temp_export_root(&self) -> Option<PathBuf> {
+        self.settings().temp_export_root
     }
 
     fn wake_worker(&self) {
@@ -871,6 +1248,7 @@ impl UploadQueue {
             .context("Open the persistent upload queue")?;
         connection.busy_timeout(Duration::from_secs(5))?;
         initialize_schema(&connection)?;
+        recover_interrupted_jobs(&connection, config.temp_export_root.as_deref())?;
 
         let shared = Arc::new(Shared {
             db: Mutex::new(connection),
@@ -883,6 +1261,7 @@ impl UploadQueue {
             wake_state: Mutex::new(false),
             wake: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
+            live: Mutex::new(HashMap::new()),
         });
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -932,16 +1311,23 @@ impl UploadQueue {
         );
         let mut request = request;
         request.source_path = source;
+        if let Some(existing) = self.active_job_for_source(&request.source_path)? {
+            return Ok(existing);
+        }
         let id = JobId::new();
         let created_at = now_ms();
         let source_size = std::fs::metadata(&request.source_path)?.len();
         self.shared.database().execute(
             "INSERT INTO upload_jobs
-             (id, request_json, status, source_size, total_bytes, created_at, updated_at)
-             VALUES (?1, ?2, 'pending', ?3, ?3, ?4, ?4)",
+             (id, request_json, status, stage, delivery, source_path, source_clip_id,
+              source_size, total_bytes, created_at, updated_at)
+             VALUES (?1, ?2, 'pending', 'queued', ?3, ?4, ?5, ?6, ?6, ?7, ?7)",
             params![
                 id.as_str(),
                 serde_json::to_string(&request)?,
+                request.delivery.as_str(),
+                request.source_path.to_string_lossy().into_owned(),
+                request.source_clip_id.as_deref(),
                 sql_u64(source_size)?,
                 created_at
             ],
@@ -958,6 +1344,338 @@ impl UploadQueue {
 
     pub fn list_jobs(&self) -> Result<Vec<UploadJob>> {
         load_jobs(&self.shared.database(), None)
+    }
+
+    /// Returns the active job already uploading `path`, if any.
+    ///
+    /// Double-clicks and repeated "upload" clicks focus the existing transfer
+    /// instead of queueing the same file twice.
+    pub fn active_job_for_source(&self, path: &Path) -> Result<Option<JobId>> {
+        let id = self
+            .shared
+            .database()
+            .query_row(
+                "SELECT id FROM upload_jobs
+                 WHERE status IN ('pending', 'uploading', 'processing')
+                   AND source_path = ?1
+                 ORDER BY created_at ASC LIMIT 1",
+                [path.to_string_lossy().into_owned()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id.map(JobId))
+    }
+
+    /// Returns an active job for the same recording and delivery option.
+    pub fn active_job_for_clip(
+        &self,
+        clip_id: &str,
+        delivery: DeliveryOption,
+    ) -> Result<Option<JobId>> {
+        let id = self
+            .shared
+            .database()
+            .query_row(
+                "SELECT id FROM upload_jobs
+                 WHERE status IN ('pending', 'uploading', 'processing')
+                   AND delivery = ?1 AND source_clip_id = ?2
+                 ORDER BY created_at ASC LIMIT 1",
+                params![delivery.as_str(), clip_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id.map(JobId))
+    }
+
+    /// Creates a durable row for a render that has not produced a file yet.
+    ///
+    /// The row is visible in Uploads as "Rendering" but the worker never picks
+    /// it up because `next_attempt_at` is parked far in the future. Call
+    /// [`Self::settle_render`] when the export finalizes, or
+    /// [`Self::fail_render`] when it does not.
+    pub fn enqueue_render(&self, id: JobId, request: RenderUploadRequest) -> Result<JobId> {
+        let created_at = now_ms();
+        let owned = request.owned;
+        let request = UploadRequest {
+            source_path: request.planned_path.clone(),
+            source_clip_id: request.source_clip_id,
+            title: request.title,
+            folder: request.folder,
+            game_id: request.game_id,
+            game: request.game,
+            tag_ids: request.tag_ids,
+            last_modified_ms: request.last_modified_ms,
+            delivery: request.delivery,
+        };
+        let owned_path = owned.then(|| request.source_path.clone());
+        self.shared.database().execute(
+            "INSERT INTO upload_jobs
+             (id, request_json, status, stage, delivery, source_path, source_clip_id,
+              source_size, total_bytes, owned_export_path, owned_export_size,
+              owned_export_retained, next_attempt_at, created_at, updated_at)
+             VALUES (?1, ?2, 'pending', 'rendering', ?3, ?4, ?5, 0, 0, ?6, 0, 0, ?7, ?8, ?8)",
+            params![
+                id.as_str(),
+                serde_json::to_string(&request)?,
+                request.delivery.as_str(),
+                request.source_path.to_string_lossy().into_owned(),
+                request.source_clip_id.as_deref(),
+                owned_path.map(|path| path.to_string_lossy().into_owned()),
+                i64::MAX / 2,
+                created_at
+            ],
+        )?;
+        self.shared
+            .emit(&id, NotificationKind::Queued, "Export queued for upload")?;
+        Ok(id)
+    }
+
+    /// Marks a rendered job ready to upload and wakes the worker.
+    ///
+    /// `output_path` is the finalized file (for `ShareOnly` this is the owned
+    /// temporary export). Its size is recorded so a later cleanup can verify
+    /// the file before deleting it.
+    pub fn settle_render(
+        &self,
+        id: &JobId,
+        output_path: &Path,
+        source_clip_id: Option<&str>,
+    ) -> Result<bool> {
+        let metadata = std::fs::metadata(output_path)
+            .with_context(|| format!("Resolve rendered output {}", output_path.display()))?;
+        ensure!(metadata.is_file(), "The rendered output is not a file");
+        let size = metadata.len();
+        let mut request = self
+            .job(id)?
+            .map(|job| job.request)
+            .context("The render job disappeared before its export finished")?;
+        request.source_path = output_path.to_path_buf();
+        if request.source_clip_id.is_none() {
+            request.source_clip_id = source_clip_id.map(str::to_owned);
+        }
+        let changed = self.shared.database().execute(
+            "UPDATE upload_jobs
+             SET request_json = ?2, source_path = ?3, source_clip_id = COALESCE(?4, source_clip_id),
+                 source_size = ?5, total_bytes = ?5, source_modified_ms = ?6,
+                 stage = 'preparing', status = 'pending', error = NULL,
+                 owned_export_size = CASE WHEN owned_export_path IS NOT NULL THEN ?5 ELSE 0 END,
+                 owned_export_retained = CASE WHEN owned_export_path IS NOT NULL THEN 1 ELSE 0 END,
+                 next_attempt_at = 0, updated_at = ?7
+             WHERE id = ?1 AND stage = 'rendering'",
+            params![
+                id.as_str(),
+                serde_json::to_string(&request)?,
+                request.source_path.to_string_lossy().into_owned(),
+                source_clip_id,
+                sql_u64(size)?,
+                modified_ms(&metadata),
+                now_ms()
+            ],
+        )? == 1;
+        if changed {
+            self.shared.wake_worker();
+        }
+        Ok(changed)
+    }
+
+    /// Marks a render that failed or was cancelled. A partial owned export is
+    /// removed only after confirming it sits in this job's managed directory.
+    pub fn fail_render(
+        &self,
+        id: &JobId,
+        message: impl Into<String>,
+        cancelled: bool,
+    ) -> Result<bool> {
+        let status = if cancelled { "canceled" } else { "failed" };
+        let stage = if cancelled { "cancelled" } else { "failed" };
+        let current = self.job(id)?;
+        let Some(job) = current else {
+            return Ok(false);
+        };
+        if job.stage != JobStage::Rendering {
+            return Ok(false);
+        }
+        if let Some(path) = job.owned_export_path.as_deref() {
+            // A render failure leaves an incomplete file. It is safe to remove
+            // because it sits at the exact planned path inside this job's own
+            // directory; a user file is never recorded here.
+            let _ = remove_owned_path(&self.shared, id, path, None);
+        }
+        let changed = self.shared.database().execute(
+            "UPDATE upload_jobs
+             SET status = ?2, stage = ?3, error = ?4, next_attempt_at = 0,
+                 owned_export_path = NULL, owned_export_retained = 0, updated_at = ?5
+             WHERE id = ?1 AND stage = 'rendering'",
+            params![id.as_str(), status, stage, message.into(), now_ms()],
+        )? == 1;
+        if changed {
+            self.shared.emit(
+                id,
+                if cancelled {
+                    NotificationKind::Canceled
+                } else {
+                    NotificationKind::Failed
+                },
+                if cancelled {
+                    "Export cancelled"
+                } else {
+                    "Export failed"
+                },
+            )?;
+        }
+        Ok(changed)
+    }
+
+    /// Live byte counters for an active transfer.
+    pub fn live_progress(&self, id: &JobId) -> Option<LiveProgressSnapshot> {
+        self.shared.live_entry(id).map(|live| live.snapshot())
+    }
+
+    /// Owned temporary exports kept because the job failed or was cancelled.
+    ///
+    /// Only jobs whose recorded file still passes the ownership check are
+    /// returned, so the UI never offers to reveal or clean a foreign file.
+    pub fn retained_exports(&self) -> Result<Vec<RetainedExport>> {
+        let jobs = load_jobs(&self.shared.database(), None)?;
+        let temp_root = self.shared.temp_export_root();
+        let mut retained = Vec::new();
+        for job in jobs {
+            if !matches!(job.status, UploadStatus::Failed | UploadStatus::Canceled) {
+                continue;
+            }
+            let Some(path) = job.owned_export_path.clone() else {
+                continue;
+            };
+            match check_owned_file(
+                temp_root.as_deref(),
+                &path,
+                job.id.as_str(),
+                job.owned_export_size,
+            ) {
+                Ownership::Owned { size } => retained.push(RetainedExport {
+                    job_id: job.id,
+                    path,
+                    size,
+                    status: job.status,
+                    title: job.share_title.or(job.request.title).unwrap_or_else(|| {
+                        job.request
+                            .source_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Recording".to_owned())
+                    }),
+                }),
+                Ownership::Missing | Ownership::NotOwned(_) => {}
+            }
+        }
+        Ok(retained)
+    }
+
+    /// Removes only owned temporary exports of failed or cancelled jobs.
+    ///
+    /// The caller must confirm first. Each path is re-checked against the
+    /// managed root, the job directory and the recorded size before deletion.
+    /// Completed jobs and user-selected files are never touched.
+    pub fn cleanup_retained_exports(&self) -> Result<CleanupReport> {
+        let jobs = load_jobs(&self.shared.database(), None)?;
+        let temp_root = self.shared.temp_export_root();
+        let mut report = CleanupReport::default();
+        for job in jobs {
+            if !matches!(job.status, UploadStatus::Failed | UploadStatus::Canceled) {
+                continue;
+            }
+            let Some(path) = job.owned_export_path.clone() else {
+                continue;
+            };
+            match check_owned_file(
+                temp_root.as_deref(),
+                &path,
+                job.id.as_str(),
+                job.owned_export_size,
+            ) {
+                Ownership::Owned { .. } => match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.shared.database().execute(
+                            "UPDATE upload_jobs
+                             SET owned_export_path = NULL, owned_export_retained = 0,
+                                 updated_at = ?2
+                             WHERE id = ?1",
+                            params![job.id.as_str(), now_ms()],
+                        )?;
+                        report.removed.push(path);
+                    }
+                    Err(error) => report
+                        .skipped
+                        .push((path, format!("Could not remove the file: {error}"))),
+                },
+                Ownership::Missing => {
+                    self.shared.database().execute(
+                        "UPDATE upload_jobs
+                         SET owned_export_path = NULL, owned_export_retained = 0, updated_at = ?2
+                         WHERE id = ?1",
+                        params![job.id.as_str(), now_ms()],
+                    )?;
+                }
+                Ownership::NotOwned(reason) => {
+                    report.skipped.push((path, reason));
+                    report.warnings.push(
+                        "A retained export was left in place because it did not match the job record."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Deletes completed job rows that no longer own a file. Files are never
+    /// touched; rows that still own a temporary export are kept so the export
+    /// stays revealable and cleanable.
+    pub fn clear_completed_jobs(&self) -> Result<usize> {
+        let mut connection = self.shared.database();
+        let transaction = connection.transaction()?;
+        let ids = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM upload_jobs
+                 WHERE status = 'completed' AND owned_export_path IS NULL",
+            )?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if ids.is_empty() {
+            transaction.commit()?;
+            return Ok(0);
+        }
+        for id in &ids {
+            transaction.execute("DELETE FROM upload_notifications WHERE job_id = ?1", [id])?;
+        }
+        let removed = transaction.execute(
+            "DELETE FROM upload_jobs
+             WHERE status = 'completed' AND owned_export_path IS NULL",
+            [],
+        )?;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    /// Share links survive restarts independently of job history.
+    pub fn list_shares(&self) -> Result<Vec<PersistedShare>> {
+        let connection = self.shared.database();
+        let mut statement = connection.prepare(
+            "SELECT video_id, url, title, updated_at FROM upload_shares ORDER BY updated_at DESC",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok(PersistedShare {
+                    video_id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    updated_at: time_from_ms(row.get(3)?),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     pub fn metrics(&self) -> Result<QueueMetrics> {
@@ -1049,9 +1767,27 @@ impl UploadQueue {
     /// Cancels a current or retryable job.  The chunk-set identifier is dropped
     /// locally; FireShare cleans the abandoned server parts after its expiry.
     pub fn cancel(&self, id: &JobId) -> Result<bool> {
+        // A cancelled render never produced a valid export; remove its partial
+        // owned file now so cleanup only ever reports real retained exports.
+        // Bind the row first so the DB lock is not held through the body.
+        let rendering = self.job(id)?;
+        if let Some(job) = rendering
+            && job.stage == JobStage::Rendering
+            && let Some(path) = job.owned_export_path.as_deref()
+        {
+            let _ = remove_owned_path(&self.shared, id, path, None);
+            self.shared.database().execute(
+                "UPDATE upload_jobs
+                 SET owned_export_path = NULL, owned_export_retained = 0 WHERE id = ?1",
+                [id.as_str()],
+            )?;
+        }
+        // Abort an in-flight body reader so a large transfer stops promptly.
+        self.shared.cancel_live(id);
         let changed = self.shared.database().execute(
             "UPDATE upload_jobs
-             SET status = 'canceled', upload_mode = NULL, upload_id = NULL,
+             SET status = 'canceled', stage = 'cancelled',
+                 upload_mode = NULL, upload_id = NULL,
                  parts_received = 0, uploaded_bytes = 0, speed_bps = NULL,
                  eta_seconds = NULL, paused_from = NULL, next_attempt_at = 0,
                  error = NULL, updated_at = ?2
@@ -1072,9 +1808,10 @@ impl UploadQueue {
     pub fn retry(&self, id: &JobId) -> Result<bool> {
         let changed = self.shared.database().execute(
             "UPDATE upload_jobs
-             SET status = 'pending', error = NULL, consecutive_failures = 0,
-                 poll_rounds = 0, paused_from = NULL, next_attempt_at = 0,
-                 accepted_at = NULL, completed_at = NULL, updated_at = ?2
+             SET status = 'pending', stage = 'queued', error = NULL,
+                 consecutive_failures = 0, poll_rounds = 0, paused_from = NULL,
+                 next_attempt_at = 0, accepted_at = NULL, completed_at = NULL,
+                 speed_bps = NULL, eta_seconds = NULL, updated_at = ?2
              WHERE id = ?1 AND status IN ('failed', 'canceled')",
             params![id.as_str(), now_ms()],
         )? == 1;
@@ -1219,7 +1956,15 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
              updated_at INTEGER NOT NULL,
              upload_started_at INTEGER,
              accepted_at INTEGER,
-             completed_at INTEGER
+             completed_at INTEGER,
+             source_path TEXT,
+             source_clip_id TEXT,
+             stage TEXT NOT NULL DEFAULT 'queued',
+             delivery TEXT NOT NULL DEFAULT 'save_and_share',
+             owned_export_path TEXT,
+             owned_export_size INTEGER NOT NULL DEFAULT 0,
+             owned_export_retained INTEGER NOT NULL DEFAULT 0,
+             cleanup_warning TEXT
          );
          CREATE INDEX IF NOT EXISTS upload_jobs_due
              ON upload_jobs(status, next_attempt_at, created_at);
@@ -1238,9 +1983,144 @@ fn initialize_schema(connection: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS upload_notifications_job
              ON upload_notifications(job_id, id);
-         PRAGMA user_version = 1;",
+         PRAGMA user_version = 2;",
     )?;
+    // Older databases predate the delivery/stage/ownership columns. Adding
+    // them in place keeps existing rows and share links readable.
+    for (name, definition) in [
+        ("source_path", "TEXT"),
+        ("source_clip_id", "TEXT"),
+        ("stage", "TEXT NOT NULL DEFAULT 'queued'"),
+        ("delivery", "TEXT NOT NULL DEFAULT 'save_and_share'"),
+        ("owned_export_path", "TEXT"),
+        ("owned_export_size", "INTEGER NOT NULL DEFAULT 0"),
+        ("owned_export_retained", "INTEGER NOT NULL DEFAULT 0"),
+        ("cleanup_warning", "TEXT"),
+    ] {
+        ensure_column(connection, "upload_jobs", name, definition)?;
+    }
+    // Backfill the plain-text lookup columns from the legacy JSON request.
+    let rows = {
+        let mut statement = connection
+            .prepare("SELECT id, request_json FROM upload_jobs WHERE source_path IS NULL")?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (id, request_json) in rows {
+        if let Ok(request) = serde_json::from_str::<UploadRequest>(&request_json) {
+            connection.execute(
+                "UPDATE upload_jobs
+                 SET source_path = ?2, source_clip_id = ?3, delivery = ?4
+                 WHERE id = ?1",
+                params![
+                    id,
+                    request.source_path.to_string_lossy().into_owned(),
+                    request.source_clip_id.as_deref(),
+                    request.delivery.as_str()
+                ],
+            )?;
+        }
+    }
     Ok(())
+}
+
+/// Adds a column when an older table does not already have it.
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let exists: bool = connection
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Jobs still marked active when the process last exited cannot resume a
+/// render. Upload-stage work can be retried from its retained file, so those
+/// rows become failed with their source intact. Partial owned renders are
+/// removed because no valid export exists yet.
+fn recover_interrupted_jobs(connection: &Connection, temp_root: Option<&Path>) -> Result<()> {
+    let now = now_ms();
+    let interrupted = {
+        let mut statement = connection.prepare(
+            "SELECT id, stage, owned_export_path, owned_export_size
+             FROM upload_jobs
+             WHERE status IN ('pending', 'uploading', 'processing')
+               AND stage IN ('rendering', 'preparing', 'uploading', 'waiting')",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for (id, stage, owned_path, owned_size) in interrupted {
+        let interrupted_render = stage == "rendering";
+        if interrupted_render && let Some(path) = owned_path {
+            let path = PathBuf::from(path);
+            let job_id = JobId(id.clone());
+            let _ = remove_owned_path_with_root(temp_root, &job_id, &path, owned_size);
+        }
+        connection.execute(
+            "UPDATE upload_jobs
+             SET status = 'failed', stage = 'failed',
+                 error = 'Interrupted because Clip Studio closed before the job finished.',
+                 next_attempt_at = 0, paused_from = NULL,
+                 owned_export_path = CASE WHEN ?2 THEN NULL ELSE owned_export_path END,
+                 owned_export_retained = CASE WHEN ?2 THEN 0 ELSE owned_export_retained END,
+                 updated_at = ?3
+             WHERE id = ?1",
+            params![id, interrupted_render, now],
+        )?;
+        connection.execute(
+            "INSERT INTO upload_notifications (job_id, kind, message, created_at)
+             VALUES (?1, 'interrupted', ?2, ?3)",
+            params![
+                id,
+                if interrupted_render {
+                    "Rendering was interrupted when Clip Studio closed."
+                } else {
+                    "The upload was interrupted when Clip Studio closed."
+                },
+                now
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Ownership check for recovery, where the queue's [`Shared`] state does not
+/// exist yet.
+fn remove_owned_path_with_root(
+    temp_root: Option<&Path>,
+    id: &JobId,
+    path: &Path,
+    recorded_size: i64,
+) -> bool {
+    let recorded = u64::try_from(recorded_size).unwrap_or(0);
+    match check_owned_file(temp_root, path, id.as_str(), recorded) {
+        Ownership::Owned { .. } => std::fs::remove_file(path).is_ok(),
+        Ownership::Missing => true,
+        Ownership::NotOwned(_) => false,
+    }
 }
 
 const JOB_COLUMNS: &str = "id, request_json, status, video_id, upload_mode, upload_id,
@@ -1248,7 +2128,9 @@ const JOB_COLUMNS: &str = "id, request_json, status, video_id, upload_mode, uplo
     source_modified_ms, total_bytes, uploaded_bytes, speed_bps, eta_seconds,
     retry_attempts, consecutive_failures, checkpoint_restarts, poll_rounds,
     next_attempt_at, paused_from, share_url, share_title, error, created_at,
-    updated_at, upload_started_at, accepted_at, completed_at";
+    updated_at, upload_started_at, accepted_at, completed_at,
+    stage, delivery, owned_export_path, owned_export_size, owned_export_retained,
+    cleanup_warning";
 
 fn load_job(connection: &Connection, id: &JobId) -> Result<Option<UploadJob>> {
     let sql = format!("SELECT {JOB_COLUMNS} FROM upload_jobs WHERE id = ?1");
@@ -1325,6 +2207,18 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UploadJob> {
     let upload_started_at: Option<i64> = row.get(27)?;
     let accepted_at: Option<i64> = row.get(28)?;
     let completed_at: Option<i64> = row.get(29)?;
+    let stage_text: String = row.get(30)?;
+    let stage = JobStage::parse(&stage_text).map_err(|error| conversion_error(30, error))?;
+    let delivery_text: String = row.get(31)?;
+    let delivery =
+        DeliveryOption::parse(&delivery_text).map_err(|error| conversion_error(31, error))?;
+    let owned_export_path = row
+        .get::<_, Option<String>>(32)?
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
+    let owned_export_size = db_u64(row, 33)?;
+    let owned_export_retained: i64 = row.get(34)?;
+    let cleanup_warning: Option<String> = row.get(35)?;
 
     let checkpoint = upload_id.map(|upload_id| UploadCheckpoint {
         upload_id,
@@ -1358,6 +2252,12 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UploadJob> {
         upload_started_at: upload_started_at.map(time_from_ms),
         accepted_at: accepted_at.map(time_from_ms),
         completed_at: completed_at.map(time_from_ms),
+        stage,
+        delivery,
+        owned_export_path,
+        owned_export_size,
+        owned_export_retained: owned_export_retained != 0,
+        cleanup_warning,
     })
 }
 
@@ -1422,6 +2322,65 @@ fn sql_u64(value: u64) -> rusqlite::Result<i64> {
     i64::try_from(value).map_err(|error| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(error.to_string())))
     })
+}
+
+/// Outcome of verifying that a path belongs to a job's managed export.
+#[derive(Debug)]
+enum Ownership {
+    Owned { size: u64 },
+    Missing,
+    NotOwned(String),
+}
+
+/// A file is owned only when it is inside the managed export root, sits in the
+/// directory named by the job id, is a regular file, and (when a recorded size
+/// exists) still has that exact size. Anything else is left untouched.
+fn check_owned_file(
+    temp_root: Option<&Path>,
+    path: &Path,
+    job_id: &str,
+    recorded_size: u64,
+) -> Ownership {
+    let Some(root) = temp_root else {
+        return Ownership::NotOwned("The managed export directory is not configured.".into());
+    };
+    if !path.starts_with(root) {
+        return Ownership::NotOwned("The file is outside the managed export directory.".into());
+    }
+    let expected_parent = root.join(job_id);
+    if path.parent() != Some(expected_parent.as_path()) {
+        return Ownership::NotOwned("The file is not inside this job's directory.".into());
+    }
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ownership::Missing,
+        Err(error) => return Ownership::NotOwned(format!("The file could not be read: {error}")),
+    };
+    if !metadata.is_file() {
+        return Ownership::NotOwned("The path is not a regular file.".into());
+    }
+    if recorded_size > 0 && metadata.len() != recorded_size {
+        return Ownership::NotOwned(
+            "The file size no longer matches the job record, so it was not removed.".into(),
+        );
+    }
+    Ownership::Owned {
+        size: metadata.len(),
+    }
+}
+
+/// Deletes an owned managed export, returning whether the file is now gone.
+fn remove_owned_path(shared: &Shared, id: &JobId, path: &Path, recorded_size: Option<u64>) -> bool {
+    match check_owned_file(
+        shared.temp_export_root().as_deref(),
+        path,
+        id.as_str(),
+        recorded_size.unwrap_or(0),
+    ) {
+        Ownership::Owned { .. } => std::fs::remove_file(path).is_ok(),
+        Ownership::Missing => true,
+        Ownership::NotOwned(_) => false,
+    }
 }
 
 fn recover_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1527,7 +2486,8 @@ fn process_pending(shared: &Shared, id: &JobId) -> Result<()> {
     let now = now_ms();
     let changed = shared.database().execute(
         "UPDATE upload_jobs
-         SET status = 'uploading', upload_started_at = COALESCE(upload_started_at, ?2),
+         SET status = 'uploading', stage = 'preparing',
+             upload_started_at = COALESCE(upload_started_at, ?2),
              next_attempt_at = 0, updated_at = ?2
          WHERE id = ?1 AND status = 'pending'",
         params![id.as_str(), now],
@@ -1675,29 +2635,40 @@ fn upload_next_piece(shared: &Shared, id: &JobId, job: &UploadJob) -> Result<()>
     let start_bytes = job.uploaded_bytes;
     let started = Instant::now();
     let transport = shared.upload_transport();
+    let live = shared.ensure_live(id, job.source_size);
+    if start_bytes == 0 {
+        live.reset(job.source_size);
+    }
+    shared.database().execute(
+        "UPDATE upload_jobs SET stage = 'uploading', updated_at = ?2
+         WHERE id = ?1 AND status = 'uploading'",
+        params![id.as_str(), now_ms()],
+    )?;
 
     match job.upload_mode.context("Upload job has no transfer mode")? {
-        UploadMode::WholeFile => match transport.upload_whole(&source, &metadata) {
-            Ok(outcome) => {
-                let Some(current) = load_job(&shared.database(), id)? else {
-                    return Ok(());
-                };
-                if matches!(
-                    current.status,
-                    UploadStatus::Paused | UploadStatus::Canceled
-                ) {
-                    return Ok(());
-                }
-                record_whole_progress(shared, id, &current, start_bytes, started)?;
-                match outcome {
-                    UploadOutcome::Accepted => mark_processing(shared, id)?,
-                    UploadOutcome::Duplicate(_) => {
-                        confirm_duplicate(shared, id, &source.video_id)?;
+        UploadMode::WholeFile => {
+            match transport.upload_whole(&source, &metadata, &ProgressSink::new(&live, 0)) {
+                Ok(outcome) => {
+                    let Some(current) = load_job(&shared.database(), id)? else {
+                        return Ok(());
+                    };
+                    if matches!(
+                        current.status,
+                        UploadStatus::Paused | UploadStatus::Canceled
+                    ) {
+                        return Ok(());
+                    }
+                    record_whole_progress(shared, id, &current, start_bytes, started)?;
+                    match outcome {
+                        UploadOutcome::Accepted => mark_processing(shared, id)?,
+                        UploadOutcome::Duplicate(_) => {
+                            confirm_duplicate(shared, id, &source.video_id)?;
+                        }
                     }
                 }
+                Err(error) => handle_upload_error(shared, id, error)?,
             }
-            Err(error) => handle_upload_error(shared, id, error)?,
-        },
+        }
         UploadMode::Chunked => {
             let mut checkpoint = job
                 .checkpoint
@@ -1745,7 +2716,12 @@ fn upload_next_piece(shared: &Shared, id: &JobId, job: &UploadJob) -> Result<()>
                 length,
                 file_size: job.source_size,
             };
-            match transport.upload_chunk(&source, &metadata, &chunk) {
+            match transport.upload_chunk(
+                &source,
+                &metadata,
+                &chunk,
+                &ProgressSink::new(&live, chunk.offset),
+            ) {
                 Ok(ChunkOutcome::Partial { received, total }) => {
                     if total != checkpoint.total_parts
                         || received <= checkpoint.parts_received
@@ -1850,7 +2826,8 @@ fn process_processing(shared: &Shared, id: &JobId) -> Result<()> {
             shared.database().execute(
                 "UPDATE upload_jobs
                  SET poll_rounds = poll_rounds + 1, next_attempt_at = ?2,
-                     consecutive_failures = 0, error = NULL, updated_at = ?3
+                     stage = 'waiting', consecutive_failures = 0, error = NULL,
+                     updated_at = ?3
                  WHERE id = ?1 AND status = 'processing'",
                 params![id.as_str(), now_ms() + duration_ms_i64(delay), now_ms()],
             )?;
@@ -1874,7 +2851,8 @@ fn mark_processing(shared: &Shared, id: &JobId) -> Result<()> {
     let now = now_ms();
     let changed = shared.database().execute(
         "UPDATE upload_jobs
-         SET status = 'processing', upload_mode = NULL, upload_id = NULL,
+         SET status = 'processing', stage = 'waiting',
+             upload_mode = NULL, upload_id = NULL,
              parts_received = total_parts,
              uploaded_bytes = total_bytes, speed_bps = NULL, eta_seconds = NULL,
              accepted_at = ?2, poll_rounds = 0,
@@ -1934,7 +2912,8 @@ fn complete_job(shared: &Shared, id: &JobId, share: RemoteShare, duplicate: bool
         let video_id = video_id.context("FireShare confirmed a job without a video identity")?;
         transaction.execute(
             "UPDATE upload_jobs
-             SET status = 'completed', share_url = ?2, share_title = ?3,
+             SET status = 'completed', stage = 'completed',
+                 share_url = ?2, share_title = ?3,
                  error = NULL, speed_bps = NULL, eta_seconds = NULL,
                  upload_mode = NULL, upload_id = NULL,
                  parts_received = total_parts, uploaded_bytes = total_bytes,
@@ -1951,6 +2930,63 @@ fn complete_job(shared: &Shared, id: &JobId, share: RemoteShare, duplicate: bool
             params![&video_id, &url, &title, now],
         )?;
         transaction.commit()?;
+    }
+    shared.clear_live(id);
+    // A job that produced a managed temporary export (share-only today, and a
+    // combined original once that path lands) deletes it only after the server
+    // confirmed the upload, and only when the path still matches this job's
+    // managed directory and recorded size. A cleanup failure never changes the
+    // completed state; it is reported separately as a warning.
+    // Bind the row first: a lock held inside an `if let` scrutinee would live
+    // through the body and deadlock the updates below.
+    let completed = load_job(&shared.database(), id)?;
+    if let Some(job) = completed
+        && let Some(path) = job.owned_export_path.clone()
+    {
+        match check_owned_file(
+            shared.temp_export_root().as_deref(),
+            &path,
+            id.as_str(),
+            job.owned_export_size,
+        ) {
+            Ownership::Owned { .. } => match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    shared.database().execute(
+                        "UPDATE upload_jobs
+                         SET owned_export_path = NULL, owned_export_retained = 0,
+                             cleanup_warning = NULL WHERE id = ?1",
+                        [id.as_str()],
+                    )?;
+                }
+                Err(error) => {
+                    let warning = format!(
+                        "Shared successfully, but the temporary export could not be removed: {error}"
+                    );
+                    shared.database().execute(
+                        "UPDATE upload_jobs
+                         SET owned_export_retained = 1, cleanup_warning = ?2 WHERE id = ?1",
+                        params![id.as_str(), warning],
+                    )?;
+                }
+            },
+            Ownership::Missing => {
+                shared.database().execute(
+                    "UPDATE upload_jobs
+                     SET owned_export_path = NULL, owned_export_retained = 0 WHERE id = ?1",
+                    [id.as_str()],
+                )?;
+            }
+            Ownership::NotOwned(reason) => {
+                let warning = format!(
+                    "Shared successfully, but the temporary export was left in place: {reason}"
+                );
+                shared.database().execute(
+                    "UPDATE upload_jobs
+                     SET owned_export_retained = 1, cleanup_warning = ?2 WHERE id = ?1",
+                    params![id.as_str(), warning],
+                )?;
+            }
+        }
     }
     let (kind, message) = if duplicate {
         (
@@ -1975,6 +3011,7 @@ fn handle_upload_error(shared: &Shared, id: &JobId, error: TransportError) -> Re
     }
     match error.kind {
         TransportFailureKind::Permanent => fail_job(shared, id, error.message, true),
+        TransportFailureKind::Cancelled => mark_cancelled(shared, id),
         TransportFailureKind::RestartRequired => {
             if job.upload_mode == Some(UploadMode::Chunked) {
                 rotate_checkpoint(shared, id, &error.message)
@@ -2017,13 +3054,14 @@ fn schedule_retry(
     );
     let changed = shared.database().execute(
         "UPDATE upload_jobs
-         SET status = ?2, retry_attempts = retry_attempts + 1,
-             consecutive_failures = ?3, next_attempt_at = ?4,
-             error = ?5, updated_at = ?6
+         SET status = ?2, stage = ?3, retry_attempts = retry_attempts + 1,
+             consecutive_failures = ?4, next_attempt_at = ?5,
+             error = ?6, updated_at = ?7
          WHERE id = ?1 AND status IN ('pending', 'uploading', 'processing')",
         params![
             id.as_str(),
             next_status.as_str(),
+            if keep_processing { "waiting" } else { "queued" },
             i64::from(failures),
             next_at,
             message.trim(),
@@ -2043,17 +3081,35 @@ fn schedule_retry(
 fn fail_job(shared: &Shared, id: &JobId, message: String, wake: bool) -> Result<()> {
     let changed = shared.database().execute(
         "UPDATE upload_jobs
-         SET status = 'failed', error = ?2, next_attempt_at = 0,
+         SET status = 'failed', stage = 'failed', error = ?2, next_attempt_at = 0,
              paused_from = NULL, speed_bps = NULL, eta_seconds = NULL,
+             owned_export_retained = CASE WHEN owned_export_path IS NOT NULL THEN 1 ELSE 0 END,
              updated_at = ?3
          WHERE id = ?1 AND status IN ('pending', 'uploading', 'processing')",
         params![id.as_str(), message, now_ms()],
     )? == 1;
     if changed {
+        shared.clear_live(id);
         shared.emit(id, NotificationKind::Failed, "Upload failed")?;
         if wake {
             shared.wake_worker();
         }
+    }
+    Ok(())
+}
+
+fn mark_cancelled(shared: &Shared, id: &JobId) -> Result<()> {
+    let changed = shared.database().execute(
+        "UPDATE upload_jobs
+         SET status = 'canceled', stage = 'cancelled', upload_mode = NULL,
+             upload_id = NULL, speed_bps = NULL, eta_seconds = NULL,
+             next_attempt_at = 0, updated_at = ?2
+         WHERE id = ?1 AND status IN ('pending', 'uploading', 'processing')",
+        params![id.as_str(), now_ms()],
+    )? == 1;
+    if changed {
+        shared.clear_live(id);
+        shared.emit(id, NotificationKind::Canceled, "Upload cancelled")?;
     }
     Ok(())
 }
@@ -2352,6 +3408,7 @@ mod tests {
             &self,
             _source: &UploadSource,
             _metadata: &UploadMetadata,
+            _progress: &ProgressSink,
         ) -> TestResult<UploadOutcome> {
             recover_lock(&self.calls).whole += 1;
             recover_lock(&self.plan)
@@ -2365,6 +3422,7 @@ mod tests {
             _source: &UploadSource,
             _metadata: &UploadMetadata,
             chunk: &UploadChunk,
+            _progress: &ProgressSink,
         ) -> TestResult<ChunkOutcome> {
             recover_lock(&self.calls).chunks.push((
                 chunk.upload_id.clone(),
@@ -2672,14 +3730,23 @@ mod tests {
             .expect("checkpoint exists")
             .upload_id
             .clone();
+        // Keep the job at its queued stage across the restart so the next open
+        // resumes it rather than treating an in-flight transfer as interrupted.
         first.shared.database().execute(
-            "UPDATE upload_jobs SET next_attempt_at = 0 WHERE id = ?1",
-            [id.as_str()],
+            "UPDATE upload_jobs SET next_attempt_at = ?2 WHERE id = ?1",
+            params![id.as_str(), i64::MAX / 2],
         )?;
         first.shutdown()?;
 
         let second_transport = FakeTransport::new(vec![Ok(Some(server_share()))], Vec::new());
         let mut second = UploadQueue::open(&data_dir, test_config(), second_transport.clone())?;
+        second.shared.database().execute(
+            "UPDATE upload_jobs SET next_attempt_at = 0 WHERE id = ?1",
+            [id.as_str()],
+        )?;
+        second.shared.wake_worker();
+        // A queued (not in-flight) job resumes on the next start and reuses its
+        // persisted chunk checkpoint.
         let completed = wait_for_job(&second, &id, |job| job.status == UploadStatus::Completed)?;
         let resumed = second_transport.calls().2;
         assert_eq!(resumed[0].1, 2);
@@ -2721,10 +3788,11 @@ mod tests {
         let old_upload_id = pending.checkpoint.as_ref().unwrap().upload_id.clone();
         first.shared.database().execute(
             "UPDATE upload_jobs
-             SET checkpoint_updated_at = ?2, next_attempt_at = 0 WHERE id = ?1",
+             SET checkpoint_updated_at = ?2, next_attempt_at = ?3 WHERE id = ?1",
             params![
                 id.as_str(),
-                now_ms() - duration_ms_i64(Duration::from_secs(2 * 60 * 60))
+                now_ms() - duration_ms_i64(Duration::from_secs(2 * 60 * 60)),
+                i64::MAX / 2
             ],
         )?;
         first.shutdown()?;
@@ -2733,6 +3801,11 @@ mod tests {
         second_config.checkpoint_ttl = Duration::from_secs(60);
         let second_transport = FakeTransport::new(vec![Ok(Some(server_share()))], Vec::new());
         let mut second = UploadQueue::open(&data_dir, second_config, second_transport.clone())?;
+        second.shared.database().execute(
+            "UPDATE upload_jobs SET next_attempt_at = 0 WHERE id = ?1",
+            [id.as_str()],
+        )?;
+        second.shared.wake_worker();
         wait_for_job(&second, &id, |job| job.status == UploadStatus::Completed)?;
         let chunks = second_transport.calls().2;
         assert_eq!(chunks[0].1, 1, "an expired set restarts at the first chunk");
@@ -2875,5 +3948,313 @@ mod tests {
             retry_after: None,
         });
         assert_eq!(consumed.kind, TransportFailureKind::RestartRequired);
+
+        assert_eq!(
+            map_fireshare_error(FireshareError::Cancelled).kind,
+            TransportFailureKind::Cancelled
+        );
+    }
+
+    fn insert_terminal_job(
+        queue: &UploadQueue,
+        id: &JobId,
+        status: &str,
+        stage: &str,
+        delivery: DeliveryOption,
+        source_path: &Path,
+        owned: Option<(&Path, u64)>,
+    ) -> Result<()> {
+        let request = UploadRequest::new(source_path.to_path_buf()).with_delivery(delivery);
+        let (owned_path, owned_size) = owned
+            .map(|(path, size)| (Some(path.to_string_lossy().into_owned()), size))
+            .unwrap_or((None, 0));
+        queue.shared.database().execute(
+            "INSERT INTO upload_jobs
+             (id, request_json, status, stage, delivery, source_path, source_size,
+              total_bytes, owned_export_path, owned_export_size, owned_export_retained,
+              created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, 1, ?10, ?10)",
+            params![
+                id.as_str(),
+                serde_json::to_string(&request)?,
+                status,
+                stage,
+                delivery.as_str(),
+                source_path.to_string_lossy().into_owned(),
+                sql_u64(owned.map_or(0, |(_, size)| size).max(1))?,
+                owned_path,
+                sql_u64(owned_size)?,
+                now_ms()
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn share_only_retains_then_removes_its_owned_export() -> Result<()> {
+        let fixture_dir = tempfile::tempdir()?;
+        let data_dir = fixture_dir.path().join("data");
+        let temp_root = data_dir.join("temp-exports");
+        let id = JobId::new();
+        let job_dir = temp_root.join(id.as_str());
+        fs::create_dir_all(&job_dir)?;
+        let owned = job_dir.join("clip.mp4");
+        fs::write(&owned, b"owned export bytes")?;
+
+        let mut config = test_config();
+        config.single_upload_threshold = 1_024;
+        config.temp_export_root = Some(temp_root.clone());
+        let transport = FakeTransport::new(
+            vec![Ok(None), Ok(None), Ok(Some(server_share()))],
+            Vec::new(),
+        );
+        recover_lock(&transport.plan)
+            .whole
+            .push_back(Err(TransportError::permanent("network unavailable")));
+        let mut queue = UploadQueue::open(&data_dir, config, transport)?;
+        queue.enqueue_render(
+            id.clone(),
+            RenderUploadRequest {
+                planned_path: owned.clone(),
+                source_clip_id: Some("recording-1".into()),
+                title: Some("Clip".into()),
+                folder: None,
+                game_id: None,
+                game: None,
+                tag_ids: Vec::new(),
+                last_modified_ms: None,
+                delivery: DeliveryOption::ShareOnly,
+                owned: true,
+            },
+        )?;
+        assert!(queue.settle_render(&id, &owned, Some("recording-1"))?);
+
+        let failed = wait_for_job(&queue, &id, |job| job.status == UploadStatus::Failed)?;
+        assert_eq!(failed.stage, JobStage::Failed);
+        assert!(failed.owned_export_retained);
+        assert!(
+            owned.exists(),
+            "the owned export survives a failed upload so it can be retried"
+        );
+        let retained = queue.retained_exports()?;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].path, owned);
+
+        // Retrying reuses the retained file; there is no render in this path.
+        assert!(queue.retry(&id)?);
+        let completed = wait_for_job(&queue, &id, |job| {
+            job.status == UploadStatus::Completed && job.owned_export_path.is_none()
+        })?;
+        assert_eq!(completed.stage, JobStage::Completed);
+        assert!(completed.cleanup_warning.is_none());
+        assert!(completed.owned_export_path.is_none());
+        assert!(
+            !owned.exists(),
+            "a confirmed share-only upload removes only its owned export"
+        );
+        assert!(completed.share_url.is_some());
+        assert!(queue.retained_exports()?.is_empty());
+        queue.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_only_removes_verified_owned_exports() -> Result<()> {
+        let fixture_dir = tempfile::tempdir()?;
+        let data_dir = fixture_dir.path().join("data");
+        let temp_root = data_dir.join("temp-exports");
+        fs::create_dir_all(&temp_root)?;
+
+        let owned_id = JobId::new();
+        let owned_dir = temp_root.join(owned_id.as_str());
+        fs::create_dir_all(&owned_dir)?;
+        let owned = owned_dir.join("owned.mp4");
+        fs::write(&owned, b"owned")?;
+
+        let foreign = fixture_dir.path().join("user-export.mp4");
+        fs::write(&foreign, b"user")?;
+
+        let wrong_id = JobId::new();
+        let wrong = owned_dir.join("mismatched.mp4");
+        fs::write(&wrong, b"mismatch")?;
+
+        let mut config = test_config();
+        config.temp_export_root = Some(temp_root.clone());
+        let mut queue = UploadQueue::open(
+            &data_dir,
+            config,
+            FakeTransport::new(Vec::new(), Vec::new()),
+        )?;
+
+        insert_terminal_job(
+            &queue,
+            &owned_id,
+            "failed",
+            "failed",
+            DeliveryOption::ShareOnly,
+            &owned,
+            Some((&owned, 5)),
+        )?;
+        insert_terminal_job(
+            &queue,
+            &JobId::new(),
+            "failed",
+            "failed",
+            DeliveryOption::ShareOnly,
+            &foreign,
+            Some((&foreign, 4)),
+        )?;
+        insert_terminal_job(
+            &queue,
+            &wrong_id,
+            "canceled",
+            "cancelled",
+            DeliveryOption::ShareOnly,
+            &wrong,
+            Some((&wrong, 8)),
+        )?;
+
+        // Only the file in this job's directory with the recorded size counts.
+        assert!(matches!(
+            check_owned_file(Some(&temp_root), &owned, owned_id.as_str(), 5),
+            Ownership::Owned { .. }
+        ));
+        assert!(matches!(
+            check_owned_file(Some(&temp_root), &owned, owned_id.as_str(), 6),
+            Ownership::NotOwned(_)
+        ));
+        assert_eq!(queue.retained_exports()?.len(), 1);
+
+        let report = queue.cleanup_retained_exports()?;
+        assert_eq!(report.removed, vec![owned.clone()]);
+        assert_eq!(report.skipped.len(), 2);
+        assert!(!owned.exists());
+        assert!(foreign.exists(), "a user export is never deleted");
+        assert!(
+            wrong.exists(),
+            "a file outside the job directory is never deleted"
+        );
+        queue.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_render_fails_and_partial_owned_export_is_removed_on_open() -> Result<()> {
+        let fixture_dir = tempfile::tempdir()?;
+        let data_dir = fixture_dir.path().join("data");
+        let temp_root = data_dir.join("temp-exports");
+        let id = JobId::new();
+        let job_dir = temp_root.join(id.as_str());
+        fs::create_dir_all(&job_dir)?;
+        let partial = job_dir.join("clip.mp4");
+        fs::write(&partial, b"partial render")?;
+
+        let mut config = test_config();
+        config.temp_export_root = Some(temp_root.clone());
+        let mut first = UploadQueue::open(
+            &data_dir,
+            config.clone(),
+            FakeTransport::new(Vec::new(), Vec::new()),
+        )?;
+        first.enqueue_render(
+            id.clone(),
+            RenderUploadRequest {
+                planned_path: partial.clone(),
+                source_clip_id: Some("recording-1".into()),
+                title: Some("Clip".into()),
+                folder: None,
+                game_id: None,
+                game: None,
+                tag_ids: Vec::new(),
+                last_modified_ms: None,
+                delivery: DeliveryOption::ShareOnly,
+                owned: true,
+            },
+        )?;
+        first.shutdown()?;
+
+        let mut second = UploadQueue::open(
+            &data_dir,
+            config,
+            FakeTransport::new(Vec::new(), Vec::new()),
+        )?;
+        let job = second.job(&id)?.context("interrupted job")?;
+        assert_eq!(job.status, UploadStatus::Failed);
+        assert_eq!(job.stage, JobStage::Failed);
+        assert!(
+            job.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Interrupted"))
+        );
+        assert!(!partial.exists(), "a partial owned render is removed");
+        assert!(
+            second
+                .list_notifications(0, 50)?
+                .iter()
+                .any(|notification| notification.kind == NotificationKind::Interrupted)
+        );
+        second.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_completed_history_keeps_files_and_share_links() -> Result<()> {
+        let (fixture_dir, path) = fixture(b"small clip")?;
+        let mut config = test_config();
+        config.single_upload_threshold = 1_024;
+        let transport = FakeTransport::new(vec![Ok(None), Ok(Some(server_share()))], Vec::new());
+        let mut queue = UploadQueue::open(fixture_dir.path().join("data"), config, transport)?;
+        let id = queue.enqueue(UploadRequest::new(path.clone()))?;
+        wait_for_job(&queue, &id, |job| job.status == UploadStatus::Completed)?;
+        assert_eq!(queue.list_shares()?.len(), 1);
+
+        let removed = queue.clear_completed_jobs()?;
+        assert_eq!(removed, 1);
+        assert!(queue.list_jobs()?.is_empty(), "completed rows are cleared");
+        assert!(path.exists(), "clearing history never deletes files");
+        let shares = queue.list_shares()?;
+        assert_eq!(shares.len(), 1, "share links persist across history clears");
+        assert!(shares[0].url.contains("/w/"));
+        queue.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_render_job_is_found_for_clip_and_source_dedupe() -> Result<()> {
+        let fixture_dir = tempfile::tempdir()?;
+        let data_dir = fixture_dir.path().join("data");
+        let temp_root = data_dir.join("temp-exports");
+        let id = JobId::new();
+        let planned = temp_root.join(id.as_str()).join("clip.mp4");
+        fs::create_dir_all(planned.parent().expect("job dir"))?;
+        let mut config = test_config();
+        config.temp_export_root = Some(temp_root);
+        let mut queue = UploadQueue::open(
+            &data_dir,
+            config,
+            FakeTransport::new(Vec::new(), Vec::new()),
+        )?;
+        queue.enqueue_render(
+            id.clone(),
+            RenderUploadRequest {
+                planned_path: planned.clone(),
+                source_clip_id: Some("recording-1".into()),
+                title: None,
+                folder: None,
+                game_id: None,
+                game: None,
+                tag_ids: Vec::new(),
+                last_modified_ms: None,
+                delivery: DeliveryOption::ShareOnly,
+                owned: false,
+            },
+        )?;
+        assert_eq!(
+            queue.active_job_for_clip("recording-1", DeliveryOption::ShareOnly)?,
+            Some(id.clone())
+        );
+        assert_eq!(queue.active_job_for_source(&planned)?, Some(id));
+        queue.shutdown()?;
+        Ok(())
     }
 }

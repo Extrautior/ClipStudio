@@ -2504,6 +2504,15 @@ fn audio_waveform_signature(segments: &[Segment]) -> u64 {
         segment.audio_tracks.len().hash(&mut hasher);
         for track in &segment.audio_tracks {
             track.track_id.hash(&mut hasher);
+            track.companion_unavailable.hash(&mut hasher);
+            // A replaced or re-associated microphone file keeps the track id;
+            // its identity must still invalidate the cached stem waveforms.
+            if let Some(companion) = &track.companion {
+                companion.path.hash(&mut hasher);
+                companion.file_size.hash(&mut hasher);
+                companion.modified_ns.hash(&mut hasher);
+                companion.offset_ms.hash(&mut hasher);
+            }
         }
     }
     hasher.finish()
@@ -2914,10 +2923,13 @@ fn draw_audio_lanes(
             let combined = segment.combined_audio_track_id();
             let audio_mode = segment.resolved_audio_mode();
             // Which stream this clip actually plays in its current routing mode.
-            let routed = match audio_mode {
-                AudioMode::Combined => Some(track.track_id) == combined,
-                AudioMode::Individual => Some(track.track_id) != combined,
-            };
+            // A companion file is not inside the embedded combined stream, so it
+            // is routed in both modes.
+            let routed = track.is_companion()
+                || match audio_mode {
+                    AudioMode::Combined => Some(track.track_id) == combined,
+                    AudioMode::Individual => Some(track.track_id) != combined,
+                };
             // A preview solo elsewhere on this clip silences every other lane.
             let muted_by_solo = studio
                 .preview_solo
@@ -3285,10 +3297,17 @@ fn draw_audio_chip(
 
 fn track_display_name(track: &AudioTrackSettings) -> String {
     let name = track.name.trim();
-    if name.is_empty() {
+    let name = if name.is_empty() {
         format!("Track {}", track.track_id.saturating_add(1))
     } else {
         name.to_owned()
+    };
+    // A missing companion file keeps its row so the association and mix
+    // survive, but it must read as unavailable rather than silent by choice.
+    if track.is_companion() && track.companion_unavailable {
+        format!("{name} (missing)")
+    } else {
+        name
     }
 }
 
