@@ -186,7 +186,12 @@ pub(crate) fn projects_panel(studio: &mut Studio, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for summary in summaries.iter() {
-                project_row(studio, ui, summary);
+                // Scope every row's widget ids to its recording so the row
+                // response (and its context menu) stays attached to the same
+                // recording across reorders and cache refreshes.
+                ui.push_id(("project-row", summary.recording_id.as_str()), |ui| {
+                    project_row(studio, ui, summary);
+                });
                 ui.add_space(8.0);
             }
         });
@@ -201,6 +206,11 @@ fn project_row(studio: &mut Studio, ui: &mut egui::Ui, summary: &ProjectSummary)
         .find(|clip| clip.id == summary.recording_id)
         .map_or_else(|| summary.title.clone(), |clip| clip.title.clone());
     let mut open = false;
+    let mut remove = false;
+    // The row response is created after the child buttons, so it can win the
+    // click. Keep the button rects to route the click by pointer position.
+    let mut trash_rect: Option<egui::Rect> = None;
+    let mut continue_rect: Option<egui::Rect> = None;
     let response = egui::Frame::new()
         .fill(theme::PANEL)
         .corner_radius(CornerRadius::same(theme::R_LG))
@@ -210,8 +220,8 @@ fn project_row(studio: &mut Studio, ui: &mut egui::Ui, summary: &ProjectSummary)
             ui.horizontal(|ui| {
                 project_thumbnail(studio, ui, summary, Vec2::new(150.0, 84.0));
                 ui.add_space(12.0);
-                let button_width = 132.0;
-                let text_width = (ui.available_width() - button_width - 8.0).max(120.0);
+                let actions_width = 132.0 + 28.0 + 8.0;
+                let text_width = (ui.available_width() - actions_width - 8.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(text_width, 84.0),
                     Layout::top_down(Align::Min),
@@ -263,9 +273,23 @@ fn project_row(studio: &mut Studio, ui: &mut egui::Ui, summary: &ProjectSummary)
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::secondary_button(ui, "Continue editing").clicked() {
+                    let keep = theme::secondary_button(ui, "Continue editing");
+                    if keep.clicked() {
                         open = true;
                     }
+                    continue_rect = Some(keep.rect);
+                    ui.add_space(4.0);
+                    let trash = theme::icon_button_sized(
+                        ui,
+                        icons::TRASH,
+                        "Remove saved edit",
+                        28.0,
+                        false,
+                    );
+                    if trash.clicked() {
+                        remove = true;
+                    }
+                    trash_rect = Some(trash.rect);
                 });
             });
         })
@@ -283,11 +307,68 @@ fn project_row(studio: &mut Studio, ui: &mut egui::Ui, summary: &ProjectSummary)
     theme::focus_ring(ui, &response);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.clone()));
-    if response.clicked() {
-        open = true;
+    // Right-click uses this row's recording; the pushed id keeps the popup
+    // from ever attaching to a neighbouring row after a reorder.
+    response.context_menu(|ui| project_row_menu(studio, ui, summary));
+    if response.clicked() && !remove {
+        let pointer = response
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|input| input.pointer.interact_pos()));
+        if route_row_click(trash_rect, continue_rect, pointer) == Some(RowAction::Remove) {
+            remove = true;
+        } else {
+            open = true;
+        }
     }
-    if open && let Err(error) = studio.open_saved_project(&summary.recording_id) {
+    if remove {
+        set_pending(PendingAction::RemoveSaved(summary.recording_id.clone()));
+    } else if open && let Err(error) = studio.open_saved_project(&summary.recording_id) {
         studio.set_error(error);
+    }
+}
+
+/// Action a click on a project row resolves to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    Open,
+    Remove,
+}
+
+/// Routes a click that landed on the row background. The row response is
+/// registered after its child buttons, so their responses can miss the click;
+/// the pointer position decides instead. A hit on the trash button removes,
+/// the "Continue editing" button and the rest of the row open the project.
+fn route_row_click(
+    trash_rect: Option<egui::Rect>,
+    continue_rect: Option<egui::Rect>,
+    pointer: Option<egui::Pos2>,
+) -> Option<RowAction> {
+    let pointer = pointer?;
+    let hits =
+        |rect: Option<egui::Rect>| rect.is_some_and(|rect| rect.expand(2.0).contains(pointer));
+    if hits(trash_rect) {
+        Some(RowAction::Remove)
+    } else if hits(continue_rect) {
+        Some(RowAction::Open)
+    } else {
+        None
+    }
+}
+
+/// Saved-edit actions shown on a project row's right-click menu. The row is
+/// the only place a project can be removed when its recording is no longer in
+/// the visible library.
+fn project_row_menu(studio: &mut Studio, ui: &mut egui::Ui, summary: &ProjectSummary) {
+    if theme::menu_item(ui, Some(icons::PENCIL_SIMPLE), "Continue editing", None).clicked() {
+        ui.close();
+        if let Err(error) = studio.open_saved_project(&summary.recording_id) {
+            studio.set_error(error);
+        }
+    }
+    theme::divider(ui);
+    if theme::menu_item_danger(ui, Some(icons::TRASH), "Remove saved edit").clicked() {
+        ui.close();
+        set_pending(PendingAction::RemoveSaved(summary.recording_id.clone()));
     }
 }
 
@@ -425,7 +506,7 @@ pub(crate) fn pending_dialogs(studio: &mut Studio, context: &egui::Context) {
                 ),
                 PendingAction::RemoveSaved(_) => (
                     "Remove saved edit?",
-                    "Only the saved edit is deleted. The recording, other saved edits and any exported videos stay untouched.",
+                    "Only the saved edit is removed. The recording, its microphone file and any exported videos are kept.",
                     "Remove saved edit",
                 ),
             };
@@ -465,5 +546,54 @@ pub(crate) fn pending_dialogs(studio: &mut Studio, context: &egui::Context) {
         clear_pending();
     } else if cancel {
         clear_pending();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, width: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, 10.0), egui::vec2(width, 28.0))
+    }
+
+    #[test]
+    fn row_click_routes_by_button_position() {
+        let trash = rect(100.0, 28.0);
+        let keep = rect(132.0, 132.0);
+        let pointer = |x: f32| Some(egui::pos2(x, 24.0));
+
+        // Inside the trash button: removal, even though it sits beside "Continue".
+        assert_eq!(
+            route_row_click(Some(trash), Some(keep), pointer(110.0)),
+            Some(RowAction::Remove)
+        );
+        // Inside "Continue editing": open.
+        assert_eq!(
+            route_row_click(Some(trash), Some(keep), pointer(150.0)),
+            Some(RowAction::Open)
+        );
+        // Anywhere else on the row: open.
+        assert_eq!(
+            route_row_click(Some(trash), Some(keep), pointer(10.0)),
+            None
+        );
+        // No pointer position (e.g. keyboard activation): open.
+        assert_eq!(route_row_click(Some(trash), Some(keep), None), None);
+    }
+
+    #[test]
+    fn row_click_expands_the_trash_hit_area_by_two_pixels() {
+        let trash = rect(100.0, 28.0);
+        // One pixel outside the raw rect is still a trash hit.
+        assert_eq!(
+            route_row_click(Some(trash), None, Some(egui::pos2(99.0, 24.0))),
+            Some(RowAction::Remove)
+        );
+        // Three pixels outside falls back to the row.
+        assert_eq!(
+            route_row_click(Some(trash), None, Some(egui::pos2(97.0, 24.0))),
+            None
+        );
     }
 }

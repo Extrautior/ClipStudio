@@ -67,7 +67,7 @@ If you do not run Fireshare, leave the server blank and use local export only.
 
 ## Installation
 
-Download `NoiseToggleClipStudio-1.0.2-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
+Download `NoiseToggleClipStudio-1.0.3-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
 
 ```text
 %LOCALAPPDATA%\Programs\NoiseToggle Clip Studio
@@ -108,7 +108,7 @@ AMD documents the feature but not its exact filenames; the matching rules were b
 
 ### Projects
 
-Edits are saved automatically per recording in `%LOCALAPPDATA%\NoiseToggle\ClipStudio\studio.sqlite3` (table `drafts`), a fraction of a second after each change and when you close the app. They survive restarts, updates and reinstalls (uninstalling never removes this folder). **Projects** in the library sidebar lists recordings with real edits, with **Continue editing**, and keeps projects visible even when the recording was removed from the library or its file is missing. To back them up, close Clip Studio and copy `studio.sqlite3` together with any `studio.sqlite3-wal` and `studio.sqlite3-shm` files.
+Edits are saved automatically per recording in `%LOCALAPPDATA%\NoiseToggle\ClipStudio\studio.sqlite3` (table `drafts`), a fraction of a second after each change and when you close the app. They survive restarts, updates and reinstalls (uninstalling never removes this folder). **Projects** in the library sidebar lists recordings with real edits, with **Continue editing** and **Remove saved edit** (right-click or the remove button; only the saved edit is deleted), and keeps projects visible even when the recording was removed from the library or its file is missing. To back them up, close Clip Studio and copy `studio.sqlite3` together with any `studio.sqlite3-wal` and `studio.sqlite3-shm` files.
 
 ### Editor
 
