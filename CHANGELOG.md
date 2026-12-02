@@ -2,6 +2,13 @@
 
 All notable changes to NoiseToggle Clip Studio are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-02
+
+### Fixed
+
+- A recording's right-click menu could act on a different recording. Right-clicking selected the recording and opened the details panel, which reflowed the grid under the open menu, so the menu then belonged to whichever card moved beneath it. Right-clicking no longer reflows the library, and each card's menu is tied to its own recording.
+- Reveal in Explorer now uses the Windows Shell to open the folder with the recording selected, including when an Explorer window for that folder is already open. The 1.0.1 change did not select the file reliably.
+
 ## [1.0.1] - 2026-12-02
 
 ### Added

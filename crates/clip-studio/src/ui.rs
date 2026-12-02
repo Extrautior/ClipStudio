@@ -1240,3 +1240,10 @@ pub(crate) fn qa_show_audio(context: &egui::Context) {
     editor::select_editor_tool_at(context, EditorTool::Audio);
     timeline::show_audio_lanes(context);
 }
+
+/// QA-only: run the library "Reveal in Explorer" action for one clip.
+pub(crate) fn qa_reveal(studio: &Studio, clip_id: &str) {
+    if let Some(clip) = studio.clips.iter().find(|clip| clip.id == clip_id) {
+        library::reveal_in_explorer(studio, clip);
+    }
+}

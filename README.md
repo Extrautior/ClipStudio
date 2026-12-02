@@ -67,7 +67,7 @@ If you do not run Fireshare, leave the server blank and use local export only.
 
 ## Installation
 
-Download `NoiseToggleClipStudio-1.0.1-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
+Download `NoiseToggleClipStudio-1.0.2-x64-Setup.exe` from the [latest release](https://github.com/Extrautior/ClipStudio/releases/latest) and run it. The installer is per-user and does not request elevation. It installs to:
 
 ```text
 %LOCALAPPDATA%\Programs\NoiseToggle Clip Studio

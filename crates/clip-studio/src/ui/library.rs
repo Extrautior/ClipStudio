@@ -560,7 +560,12 @@ fn virtual_grid(studio: &mut Studio, ui: &mut egui::Ui, clips: &[Clip]) {
                             let Some(clip) = clips.get(index) else {
                                 break;
                             };
-                            clip_card(studio, ui, clip, card_width);
+                            // Key every card by its recording so an open context
+                            // menu stays with that recording when the grid reflows
+                            // (for example when the details panel opens).
+                            ui.push_id(("clip-card", clip.id.as_str()), |ui| {
+                                clip_card(studio, ui, clip, card_width);
+                            });
                         }
                     },
                 );
@@ -574,7 +579,9 @@ fn virtual_list(studio: &mut Studio, ui: &mut egui::Ui, clips: &[Clip]) {
         .show_rows(ui, LIST_ROW_HEIGHT, clips.len(), |ui, row_range| {
             for index in row_range {
                 if let Some(clip) = clips.get(index) {
-                    clip_list_row(studio, ui, clip);
+                    ui.push_id(("clip-row", clip.id.as_str()), |ui| {
+                        clip_list_row(studio, ui, clip);
+                    });
                 }
             }
         });
@@ -685,7 +692,10 @@ fn clip_card(studio: &mut Studio, ui: &mut egui::Ui, clip: &Clip, width: f32) {
     if response.double_clicked() && !favorite_hit {
         studio.open_editor(&clip.id);
     }
-    if response.secondary_clicked() {
+    // Showing the details panel reflows the grid under the open context
+    // menu, so a right-click only moves an existing selection; it never
+    // opens the panel. Menu actions always name this recording explicitly.
+    if response.secondary_clicked() && studio.selected.is_some() {
         studio.select_clip(&clip.id);
     }
     response.context_menu(|ui| clip_context_menu(studio, clip, ui));
@@ -805,7 +815,10 @@ fn clip_list_row(studio: &mut Studio, ui: &mut egui::Ui, clip: &Clip) {
     if response.double_clicked() && !favorite_hit {
         studio.open_editor(&clip.id);
     }
-    if response.secondary_clicked() {
+    // Showing the details panel reflows the grid under the open context
+    // menu, so a right-click only moves an existing selection; it never
+    // opens the panel. Menu actions always name this recording explicitly.
+    if response.secondary_clicked() && studio.selected.is_some() {
         studio.select_clip(&clip.id);
     }
     response.context_menu(|ui| clip_context_menu(studio, clip, ui));
@@ -1533,7 +1546,7 @@ fn route_favorite_click(
 /// Reveals the recording in Explorer with the file selected. The catalog
 /// resolver re-checks the disk first, so a stale stored status cannot make this
 /// fall back to the folder while the file is present.
-fn reveal_in_explorer(studio: &Studio, clip: &Clip) {
+pub(crate) fn reveal_in_explorer(studio: &Studio, clip: &Clip) {
     let resolved = studio
         .catalog
         .resolve_source(&clip.id)
@@ -1549,12 +1562,18 @@ fn reveal_in_explorer(studio: &Studio, clip: &Clip) {
     };
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         let plain = plain_explorer_path(&target);
-        // Explorer expects the selection switch and path as one raw argument.
-        let _ = std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", plain.to_string_lossy()))
-            .spawn();
+        // The Shell API selects the item reliably (including in an Explorer
+        // window that is already open). COM work runs off the UI thread.
+        std::thread::spawn(move || {
+            if !shell_select_item(&plain) {
+                use std::os::windows::process::CommandExt;
+                // Explorer expects the selection switch and path as one raw argument.
+                let _ = std::process::Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{}\"", plain.to_string_lossy()))
+                    .spawn();
+            }
+        });
     }
     #[cfg(not(windows))]
     {
@@ -1569,6 +1588,30 @@ fn spawn_explorer(path: &std::path::Path) {
 }
 
 /// Explorer cannot select a path written with the `\\?\` extended prefix.
+/// Opens the containing folder in Explorer with `path` selected. Returns
+/// `false` when the Shell could not resolve or show the item.
+#[cfg(windows)]
+fn shell_select_item(path: &std::path::Path) -> bool {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::core::HSTRING;
+
+    // SAFETY: COM is initialized for this dedicated thread and balanced below;
+    // the item ID list is created and freed here and never escapes.
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let item = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        let shown = !item.is_null() && SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+        if !item.is_null() {
+            ILFree(Some(item));
+        }
+        if initialized {
+            CoUninitialize();
+        }
+        shown
+    }
+}
+
 fn plain_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
     let text = path.to_string_lossy();
     if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {

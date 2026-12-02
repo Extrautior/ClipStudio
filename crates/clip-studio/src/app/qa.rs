@@ -113,6 +113,7 @@ impl Studio {
             ("delete", Some(id)) => self.begin_delete(id),
             ("rename", Some(id)) => self.begin_rename(id),
             ("details", Some(id)) => self.open_details(id),
+            ("reveal", Some(id)) => crate::ui::qa_reveal(self, id),
             ("editor", Some(id)) => self.open_editor(id),
             ("audio", Some(id)) => {
                 self.open_editor(id);
